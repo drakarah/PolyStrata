@@ -85,6 +85,7 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
+    size_t direct_file_bytes() const override { return ple_direct_ ? ple_table_bytes_ : 0; }
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         (void) n;
@@ -260,6 +261,7 @@ private:
     uint32_t ple_type_ = 0;
     size_t ple_row_bytes_ = 0;
     uint64_t ple_table_rows_ = 0;
+    size_t ple_table_bytes_ = 0;   ///< the table's bytes in its file
     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (the default); null when mapped
     uint8_t* h_ple_raw_ = nullptr;   ///< pinned [rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it

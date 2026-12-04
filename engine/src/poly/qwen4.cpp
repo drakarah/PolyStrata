@@ -245,6 +245,7 @@ void Qwen4::load_geometry() {
         const size_t payload = gg_->payload(*pt);
         need(ple_table_rows_ > 0 && payload % ple_table_rows_ == 0, "bad per_layer_token_embd payload");
         ple_row_bytes_ = payload / (size_t) ple_table_rows_;
+        ple_table_bytes_ = payload;
         need(ple_type_ == kTypeF32 || type_converts(ple_type_), "unsupported per_layer_token_embd type");
         if (ple_type_ != kTypeF32 && ple_type_ != kTypeF16 && ple_type_ != kTypeBF16) {
             const int bv = type_block_values(ple_type_);

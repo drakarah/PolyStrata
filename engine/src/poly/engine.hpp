@@ -635,6 +635,9 @@ protected:
     /// A token's experts outside VRAM may go to the host's threads through the doorbell (h_bell_): the architecture
     /// routes on the card (route_card()) and sums a token's experts in moe_card() when moe_sum_later() is false.
     virtual bool bells() const { return false; }
+    /// Bytes of the model's files the architecture reads straight from disk, with no page cache (Qwen4's PLE n-gram
+    /// table through the Direct reader): they are not RAM the files need, which fill_expert_cache()'s reserve counts.
+    virtual size_t direct_file_bytes() const { return 0; }
     /// follow(): the tokens over which an expert's recent uses halve (kSwapHalf for every family but Inkling 2).
     virtual int swap_half() const;
     /// Options::expert_swaps when it is not given (-1): the uploads on their way into the cache at a time.
