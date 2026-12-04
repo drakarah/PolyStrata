@@ -78,6 +78,7 @@ protected:
     int streams() const override { return hc_; }
     void reset_call() override;
     void begin_step(const int32_t* tokens, int n) override;
+    void read_begins(const int32_t* tokens, int n) override;
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -202,6 +203,10 @@ private:
     void ple_read_ahead(int32_t token, int64_t pos);
     /// Waits for the reads ple_read_ahead() asked for (before the window's own read, and before the reader closes).
     void ple_drain_ahead();
+    /// A prompt's rows read ahead (read_begins()): the chunks from ple_pr_next_ up to `to` (positions) asked for.
+    void ple_prompt_issue(int64_t to);
+    /// Waits for the prompt chunks that start before `end` (all of them: INT64_MAX).
+    void ple_prompt_drain(int64_t end);
     void ple(Block& B, int n);
     void gdn(Block& B, int n);
     void attn(Block& B, int il, int64_t pos, int n);
@@ -275,6 +280,16 @@ private:
     int ple_ahead_n_ = 0;                                        ///< tickets out
     int ple_ahead_next_ = 0;                                     ///< the window's next token to read ahead
     bool ple_ahead_ = true;                                      ///< STRATA_QWEN4_PLE_AHEAD=0: off
+    struct PleChunk {
+        int64_t p0 = 0;                           ///< its first position
+        strata::ngram::PleReader::Ticket tk;
+        std::vector<uint8_t> raw;                 ///< the reads' landing place
+    };
+    static constexpr int kPleChunk = 1024;        ///< a prompt's tokens a chunk of reads (read_begins())
+    static constexpr int kPleAheadToks = 4096;    ///< a prompt's tokens asked for ahead of the call being read
+    std::vector<PleChunk> ple_pr_;                ///< a prompt's chunks asked for and not yet waited for
+    std::vector<int32_t> ple_pr_tok_;             ///< the read's tokens (images as ple_img_), from ple_pr_pos0_
+    int64_t ple_pr_pos0_ = 0, ple_pr_next_ = 0;   ///< the read's first position, and the next one to ask for
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     std::vector<std::array<int32_t, kPleRing>> ple_ring_;
     std::vector<int64_t> ple_idx_;

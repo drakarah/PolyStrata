@@ -42468,7 +42468,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly",
-   "note": "Qwen4 (qwen4exp) with the Direct PLE reader (not --ple-mmap, not Metal): while the MTP block drafts a verify window's guesses, draft_step() asks the reader for each known token's n-gram rows, so they are in the row cache when the window's prepare_ple() reads them (ple_read_ahead()). The same rows and sums. Default on; =0 reads each window's rows when it starts, as before (engine/src/poly/qwen4.cpp)",
+   "note": "Qwen4 (qwen4exp) with the Direct PLE reader (not --ple-mmap, not Metal): rows are asked for before they are needed and land in the reader's row cache, where prepare_ple() then finds them. In decode, draft_step() asks for each verify-window token's rows while the MTP block drafts the guesses after it (ple_read_ahead()); in a prompt read, read_begins() asks for the prompt's rows in chunks of 1,024 tokens, up to 4,096 ahead of the call being read, while the first layers run. The same rows and sums. Default on; =0 reads each step's rows when it starts, as before (engine/src/poly/qwen4.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
