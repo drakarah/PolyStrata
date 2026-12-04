@@ -261,8 +261,10 @@ void Qwen4::load_geometry() {
             if (file >= 0) {
                 ple_reader_ = std::make_unique<strata::ngram::PleReader>();
                 std::string err;
+                // 64 reads at once: a prompt's call asks for 16,384 rows, and on Linux each of the reader's threads
+                // issues one blocking read (16 by default, the Flash Next decode's need)
                 if (ple_reader_->open(gg_->paths()[(size_t) file], (uint64_t) off, ple_table_rows_, 256, 1u << 20,
-                                      err, true, (uint32_t) ple_row_bytes_)) {
+                                      err, true, (uint32_t) ple_row_bytes_, 64)) {
                     ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
                     ple_direct_ = true;
                 } else {

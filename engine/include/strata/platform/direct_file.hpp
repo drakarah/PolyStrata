@@ -38,7 +38,9 @@ public:
     DirectFile(const DirectFile&) = delete;
     DirectFile& operator=(const DirectFile&) = delete;
 
-    bool open(const std::string& path, std::string& err);
+    /// `threads`: the reads issued at once, where a thread issues one blocking read at a time (not Windows, whose
+    /// threads only submit); 0: the default (16).  STRATA_IO_THREADS overrides either.
+    bool open(const std::string& path, std::string& err, int threads = 0);
     void close();
     bool is_open() const;
     uint64_t size() const;
