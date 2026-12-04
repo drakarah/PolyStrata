@@ -196,6 +196,12 @@ private:
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
+    /// The direct PLE reader's rows of `token` at `pos`, the verify window's token at pos - pos_, asked for while
+    /// the guesses after it are drafted: the reads land in the reader's row cache, and the window's own read in
+    /// prepare_ple() takes them from there.  Rows only; nothing the model computes changes.
+    void ple_read_ahead(int32_t token, int64_t pos);
+    /// Waits for the reads ple_read_ahead() asked for (before the window's own read, and before the reader closes).
+    void ple_drain_ahead();
     void ple(Block& B, int n);
     void gdn(Block& B, int n);
     void attn(Block& B, int il, int64_t pos, int n);
@@ -262,6 +268,13 @@ private:
     uint64_t ple_table_rows_ = 0;
     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (the default); null when mapped
     uint8_t* h_ple_raw_ = nullptr;   ///< pinned [rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
+    static constexpr int kPleAhead = 8;                          ///< a window's tokens read ahead at most
+    std::vector<uint8_t> ple_ahead_raw_;                         ///< kPleAhead tokens' rows, the reads' landing place
+    strata::ngram::PleReader::Ticket ple_ahead_tk_[kPleAhead];   ///< the reads ple_read_ahead() has out
+    int32_t ple_ahead_tok_[kPleAhead] = {};                      ///< the window's tokens read ahead, from pos_
+    int ple_ahead_n_ = 0;                                        ///< tickets out
+    int ple_ahead_next_ = 0;                                     ///< the window's next token to read ahead
+    bool ple_ahead_ = true;                                      ///< STRATA_QWEN4_PLE_AHEAD=0: off
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     std::vector<std::array<int32_t, kPleRing>> ple_ring_;
     std::vector<int64_t> ple_idx_;

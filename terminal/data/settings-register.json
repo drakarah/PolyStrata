@@ -42440,6 +42440,39 @@
    "retired_in": "0.2.16"
   },
   {
+   "name": "STRATA_QWEN4_PLE_AHEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 272,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Qwen4 (qwen4exp) with the Direct PLE reader (not --ple-mmap, not Metal): while the MTP block drafts a verify window's guesses, draft_step() asks the reader for each known token's n-gram rows, so they are in the row cache when the window's prepare_ple() reads them (ple_read_ahead()). The same rows and sums. Default on; =0 reads each window's rows when it starts, as before (engine/src/poly/qwen4.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RAM_ADAPT",
    "backends": [
     "cuda-hip"
