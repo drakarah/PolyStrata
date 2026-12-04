@@ -42440,6 +42440,39 @@
    "retired_in": "0.2.16"
   },
   {
+   "name": "STRATA_QWEN4_KERNEL_TABLES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 257,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Qwen4 (qwen4exp) on CUDA: in a prompt read of several calls, moe_rows() hands a call's row tables to the card by a kernel (copy2) that reads them from pinned memory, as Inkling 2's STRATA_INK_KERNEL_TABLES, instead of a copy that waits behind the layer's expert uploads on the card's one upload copy engine. Same bits, no extra VRAM. Default on; =0 keeps the copies, as before. HIP and Metal never take it (engine/src/poly/qwen4.cpp, engine.cpp moe_rows())",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RAM_ADAPT",
    "backends": [
     "cuda-hip"
