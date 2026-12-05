@@ -377,12 +377,13 @@ void Qwen4::load_drafter() {
     d_hnorm_ = load_hc_norm(tensor(n_layer_, "nextn.hnorm.weight"), blk(n_layer_, "nextn.hnorm.weight"));
     d_hc_head_ = load_gr(n_layer_, "nextn.hc_head", false);
 #if !defined(STRATA_GPU_METAL)
-    // The block's guesses from a 2-bit copy of the whole output matrix (pick_guess()), every token of the vocabulary
-    // where the head's own product took the first 131,072 (guess_vocab()), in less time: a guess outside them had no
-    // chance, and in Russian, say, about half the tokens are.  STRATA_QWEN4_DRAFT_HEAD2=0: the product, as before.
+    // STRATA_QWEN4_DRAFT_HEAD2=1 (opt-in): the block's guesses from a 2-bit copy of the whole output matrix
+    // (pick_guess()), every token of the vocabulary where the head's own product takes the first 131,072
+    // (guess_vocab()), in less time: a guess outside them has no chance, and in French, Dutch or Russian prose 13 to 66%
+    // of the tokens are.  It costs 152 MiB of VRAM, which English text, nearly all below 131,072, gets nothing for.
     const char* h2 = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
     // (not with --no-draft, --window 1 or a DFlash2 drafter: the block does not guess then)
-    if (!(h2 && h2[0] == '0') && opt_.draft && opt_.window != 1 && opt_.draft_model.empty() && output_.p &&
+    if (h2 && h2[0] == '1' && opt_.draft && opt_.window != 1 && opt_.draft_model.empty() && output_.p &&
         output_.type == 14u /* Q6_K */ && output_.n_in == 2048) {
         head2_rows_ = opt_.draft_vocab > 0 ? std::min(opt_.draft_vocab, n_vocab_) : n_vocab_;
         head2_ = dmalloc(q4_head2_bytes(head2_rows_), "the draft head's 2-bit copy");
