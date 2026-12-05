@@ -371,6 +371,12 @@ struct GatherPiece {
 /// bus, and so may the piece list itself.  One launch for many pieces, where a copy call each cost the host more
 /// than the card took for them.
 void gather_pieces(const GatherPiece* pieces, int n, void* stream);
+/// Learned expert guesses (STRATA_POLY_GUESS_LEARN, opt-in): with zr = x P^T and cr = zr M^T from lin(), per row
+/// z = zr / |zr|, scores += cr / |zr|, pred = scores; guess_learn() moves M (n_expert x r) toward the router's scores.
+void guess_finish(const float* zr, const float* cr, int rows, int r, int E, float* scores, float* z, float* pred,
+                  void* stream);
+void guess_learn(const float* z, int rows, int r, float* M, int E, const float* truth, const float* pred, float mu,
+                 void* stream);
 /// Up to 32 vectors of n values, each times its weight into its own sum, one after the other: acc[k] += x[k] * w[k]
 /// for k = 0, 1, ...  Two of them may have the same sum.
 struct ScaledRows {

@@ -1085,6 +1085,35 @@ protected:
     static constexpr int kAheadGroups = 6, kAheadGuesses = 4;
     Ahead ahead_[kAheadGroups + 1];   ///< and last, the misses a call uploads for itself (moe())
     int ahead_turn_ = 0, ahead_slots_ = 0;
+    // STRATA_POLY_GUESS_LEARN=1 (opt-in): learned guesses for vram_ahead().  moe_router() scores the router of the MoE
+    // layer guess_dist_ ahead on this layer's input, as before; guess_step() adds a correction learned online from the
+    // routers' own scores (a fixed random projection of the input to guess_r_ values, times a matrix per layer), on
+    // guess_st_ while the CPU computes this layer's experts; vram_ahead_learned() uploads, at the next layer, the
+    // guesses the card lacks whose probability passes guess_thr_, likeliest first, on guess_up_.
+    bool guess_learn_ = false;
+    int guess_dist_ = 2, guess_r_ = 64, guess_cap_ = 2;   ///< layers ahead, projection size, uploads a call at most
+    float guess_mu_ = 0.6f, guess_thr_ = 0.01f;           ///< learning rate (normalized), probability to upload
+    float* guess_P_ = nullptr;      ///< r x n_embd, fixed
+    float* guess_M_ = nullptr;      ///< per layer: n_expert x r, learned
+    float* guess_z_ = nullptr;      ///< per part and layer: the rows' projected inputs, 16 x r
+    float* guess_pred_ = nullptr;   ///< per part and layer: the corrected scores, 16 x n_expert
+    float* guess_tmp_ = nullptr;    ///< lin()'s products in guess_step()
+    float* h_gscore_ = nullptr;     ///< per part and guessed layer: the corrected scores on the host (pinned)
+    std::vector<void*> guess_ev_;   ///< and the event that marks their copy
+    std::vector<int> guess_ready_;  ///< and their rows; 0: none
+    std::vector<int> guess_src_, guess_rows_;   ///< per part and guessed layer: the layer that guessed it, its rows
+    void* guess_st_ = nullptr;      ///< guess_step()'s stream, beside st_
+    void* guess_up_ = nullptr;      ///< the guesses' uploads, at the lowest priority, beside up_
+    void* guess_last_ = nullptr;    ///< marks the last group of them
+    void* guess_done_ = nullptr;    ///< marks guess_step()'s last launch: st_ waits for it when moe() returns
+    bool guess_join_ = false;
+    int64_t guess_learned_ = 0, guess_sent_ = 0;
+    int guess_target(int il) const;
+    void guess_setup();
+    void guess_step(int il, int n);
+    void guess_truth(int il, size_t part, int n);
+    void guess_join();
+    void vram_ahead_learned(int j, int n, size_t part);
     void* up_last_ = nullptr;   ///< the `up` of the last uploads ahead put on up_
     size_t ahead_stride_ = 0;
     std::atomic<bool> map_quit_{false};

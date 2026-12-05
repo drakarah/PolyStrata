@@ -5634,4 +5634,52 @@ void coreset_mask(float* logits, int n_expert, int n_used, int rows, float share
                                                                                          rows, share);
 }
 
+// ---- Learned expert guesses (STRATA_POLY_GUESS_LEARN, opt-in) ----
+// The engine's lin() makes zr = x P^T (P: r x n_in) and cr = zr M^T (M: n_expert x r).  guess_finish(), per row:
+// z = zr / |zr|, scores += cr / |zr|, pred = scores.  guess_learn(), once the guessed layer's router has run:
+// M += mu * (truth - pred)^T z, summed over the rows.
+namespace {
+__global__ void __launch_bounds__(256)
+guess_finish_kernel(const float* __restrict__ zr, const float* __restrict__ cr, int r, int E, float* scores,
+                    float* __restrict__ z, float* __restrict__ pred) {
+    __shared__ float part[8];
+    const int row = blockIdx.x, tid = threadIdx.x;
+    float ss = 0.f;
+    for (int k = tid; k < r; k += 256) ss = fmaf(zr[(size_t) row * r + k], zr[(size_t) row * r + k], ss);
+    const float inv = rsqrtf(block_sum(ss, part) + 1e-30f);
+    for (int k = tid; k < r; k += 256) z[(size_t) row * r + k] = zr[(size_t) row * r + k] * inv;
+    for (int e = tid; e < E; e += 256) {
+        const float v = scores[(size_t) row * E + e] + cr[(size_t) row * E + e] * inv;
+        scores[(size_t) row * E + e] = v;
+        pred[(size_t) row * E + e] = v;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+guess_learn_kernel(const float* __restrict__ z, int rows, int r, float* M, int E, const float* __restrict__ truth,
+                   const float* __restrict__ pred, float mu) {
+    __shared__ float err[16];
+    const int e = blockIdx.x;
+    if (threadIdx.x < rows) err[threadIdx.x] = truth[(size_t) threadIdx.x * E + e] - pred[(size_t) threadIdx.x * E + e];
+    __syncthreads();
+    for (int k = threadIdx.x; k < r; k += blockDim.x) {
+        float g = 0.f;
+        for (int t = 0; t < rows; ++t) g = fmaf(z[(size_t) t * r + k], err[t], g);
+        M[(size_t) e * r + k] += mu * g;
+    }
+}
+}  // namespace
+
+void guess_finish(const float* zr, const float* cr, int rows, int r, int E, float* scores, float* z, float* pred,
+                  void* stream) {
+    if (rows <= 0) return;
+    guess_finish_kernel<<<rows, 256, 0, cs(stream)>>>(zr, cr, r, E, scores, z, pred);
+}
+
+void guess_learn(const float* z, int rows, int r, float* M, int E, const float* truth, const float* pred, float mu,
+                 void* stream) {
+    if (rows <= 0 || rows > 16) return;
+    guess_learn_kernel<<<E, 256, 0, cs(stream)>>>(z, rows, r, M, E, truth, pred, mu);
+}
+
 }  // namespace strata::poly

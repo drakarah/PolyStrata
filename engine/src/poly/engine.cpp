@@ -53,6 +53,7 @@
 #include <filesystem>
 #include <new>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <set>
@@ -949,6 +950,9 @@ struct Engine::Swap {
 Engine::Engine() = default;
 
 Engine::~Engine() {
+    if (guess_learn_)
+        std::fprintf(stderr, "strata-poly: learned expert guesses: %lld updates, %lld experts uploaded\n",
+                     (long long) guess_learned_, (long long) guess_sent_);
     next_.reset();
     OnCard here(device_, split_);
     map_quit_.store(true);
@@ -5784,8 +5788,8 @@ int Engine::card_rows() const {
 // The router's scores, and the copies of them and of the experts' input to the host.
 void Engine::moe_router(const Layer& L, int n) {
     const size_t ne = (size_t) n_expert_;
-    int j = (int) (&L - layers_.data()) + 1;   // the next MoE layer, whose router on this layer's input guesses ahead
-    while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
+    const int il_this = (int) (&L - layers_.data());
+    const int j = guess_target(il_this);   // the MoE layer whose router on this layer's input guesses ahead
     size_t part = 0;
     for (size_t q = 0; q < 8; ++q)
         if (ev_ == ev_row_[q]) part = q;
@@ -5800,6 +5804,10 @@ void Engine::moe_router(const Layer& L, int n) {
         } else {
             router_scores(L, n);
             lin(layers_[(size_t) j].gate_inp, xn_, d, n, xq_);
+        }
+        if (guess_learn_) {   // d is layer j's raw guess: guess_step() corrects it in moe(), off the router's way
+            copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
+            return;
         }
         copy3(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, d, h_ahead_ + part * 16 * ne, n * n_expert_, st_);
         return;
@@ -5871,6 +5879,7 @@ void Engine::vram_ahead(int j, int n, size_t part) {
     // call's own miss (moe()) waits behind them with the card.  A bus that keeps up is done before the next layer.
     // Qwen3.6 UD-Q4_K_M on a 4090 D held to 11 GiB, PCIe 4.0 x8: the first answer after a load wrote 102-109
     // tokens/s with them queued, 173-185 without; UD-Q3_K_M on the PRO 6000, PCIe 5.0 x16: 300-358 and 334-347.
+    if (guess_learn_) return vram_ahead_learned(j, n, part);
     if (up_busy()) return;
     const Layer& L = layers_[(size_t) j];
     const size_t ne = (size_t) n_expert_;
@@ -5924,6 +5933,219 @@ void Engine::vram_ahead(int j, int n, size_t part) {
     g.here = 0;
     g.il = j;
     stats_.ahead_sent += g.n;
+}
+
+// STRATA_POLY_GUESS_LEARN: vram_ahead() with the scores guess_step() corrected at the layer before.  Every row's experts
+// the card lacks whose probability passes guess_thr_, likeliest first, at most guess_cap_, once the last group of them
+// has landed.  They go on guess_up_ in their three matrices, so a call's own miss on up_ (moe()) goes between them, and
+// they leave up_last_ to it.  With the confidence the threshold gives, two layers ahead, the guesses of Qwen4-35B-A3B
+// took a sixth to an eighth more of the CPU's experts than kAheadGuesses a token of the next router.
+void Engine::vram_ahead_learned(int j, int n, size_t part) {
+    const size_t gi = part * (size_t) n_layer_ + (size_t) j;
+    if (guess_ready_[gi] != std::min(n, 16) || cudaEventQuery((cudaEvent_t) guess_ev_[gi]) != cudaSuccess) return;
+    guess_ready_[gi] = 0;
+    if (guess_last_ && cudaEventQuery((cudaEvent_t) guess_last_) == cudaErrorNotReady) return;
+    const float* gscore = h_gscore_ + gi * 16 * (size_t) n_expert_;
+    const Layer& L = layers_[(size_t) j];
+    const size_t ne = (size_t) n_expert_;
+    n = std::min(n, 16);
+    struct Cand {
+        float p;
+        int32_t e;
+    };
+    Cand c[16 * 16];
+    int nc = 0;
+    for (int r = 0; r < n; ++r) {
+        const float* s = gscore + (size_t) r * ne;
+        float mx = s[0];
+        for (size_t e = 1; e < ne; ++e) mx = std::max(mx, s[e]);
+        float sum = 0.f;
+        for (size_t e = 0; e < ne; ++e) sum += std::exp(s[e] - mx);
+        const float cut = std::log(guess_thr_ * sum) + mx;   // p >= guess_thr_  <=>  s >= cut
+        for (size_t e = 0; e < ne; ++e) {
+            if (s[e] < cut || L.slot[e] || !mirror(j, (int) e)) continue;
+            const float p = std::exp(s[e] - mx) / sum;
+            int at = -1;
+            for (int q = 0; q < nc; ++q)
+                if (c[q].e == (int32_t) e) at = q;
+            if (at >= 0) c[at].p = std::max(c[at].p, p);
+            else if (nc < 16 * 16) c[nc++] = {p, (int32_t) e};
+        }
+    }
+    std::sort(c, c + nc, [](const Cand& a, const Cand& b) { return a.p > b.p; });
+    const auto sent = [&](int32_t e) {
+        for (int h = 0; h < kAheadGroups; ++h) {
+            const Ahead& o = ahead_[h];
+            if (o.il == j && std::find(o.e, o.e + o.n, e) != o.e + o.n) return true;
+        }
+        return false;
+    };
+    const int me = ahead_turn_;
+    Ahead& g = ahead_[me];
+    int32_t up[Ahead::kSlots];
+    int n_up = 0;
+    for (int q = 0; q < nc && n_up < std::min(ahead_slots_, guess_cap_); ++q)
+        if (!sent(c[q].e)) up[n_up++] = c[q].e;
+    if (n_up == 0) return;
+    g.il = -1;
+    g.n = n_up;
+    std::copy(up, up + n_up, g.e);
+    guess_sent_ += n_up;
+    ahead_turn_ = (ahead_turn_ + 1) % kAheadGroups;
+    staged_il_ = -1;   // the staging buffer holds other experts now
+    ring_il_ = -1;
+    ck(cudaStreamWaitEvent(cs(guess_up_), (cudaEvent_t) g.read, 0), "upload ahead");
+    uint8_t* at = stage_ + (size_t) me * ahead_slots_ * ahead_stride_;
+    const size_t piece[3] = {L.gu_bytes, L.gu2() - L.gu_bytes, L.d_bytes};
+    for (int i = 0; i < g.n; ++i, at += ahead_stride_) {
+        size_t o = 0;
+        for (size_t b : piece) {
+            ck(cudaMemcpyAsync(at + o, mirror(j, g.e[i]) + o, b, cudaMemcpyHostToDevice, cs(guess_up_)), "upload ahead");
+            o += b;
+        }
+        ck(cudaEventRecord((cudaEvent_t) g.arrived[i], cs(guess_up_)), "upload ahead");
+    }
+    ck(cudaEventRecord((cudaEvent_t) g.up, cs(guess_up_)), "upload ahead");
+    guess_last_ = g.up;
+    g.here = 0;
+    g.il = j;
+    stats_.ahead_sent += g.n;
+}
+
+int Engine::guess_target(int il) const {
+    int j = il;
+    for (int s = 0; s < (guess_learn_ ? guess_dist_ : 1); ++s) {
+        ++j;
+        while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
+    }
+    return j;
+}
+
+void Engine::guess_setup() {
+#if defined(STRATA_GPU_METAL)
+    return;
+#else
+    // on when vram_ahead() uploads guesses; not with pool_ (pool_ahead() reads the next router's raw scores)
+    const char* on = std::getenv("STRATA_POLY_GUESS_LEARN");
+    if (!on || on[0] != '1' || ahead_slots_ <= 0 || pool_ || n_layer_ <= 0) return;
+    // two layers ahead at least: the guesses go up at the layer after guess_step() made them
+    if (const char* v = std::getenv("STRATA_POLY_GUESS_DIST")) guess_dist_ = std::max(2, std::atoi(v));
+    if (const char* v = std::getenv("STRATA_POLY_GUESS_RANK")) guess_r_ = std::max(8, std::atoi(v));
+    if (const char* v = std::getenv("STRATA_POLY_GUESS_MU")) guess_mu_ = (float) std::atof(v);
+    if (const char* v = std::getenv("STRATA_POLY_GUESS_THR")) guess_thr_ = (float) std::atof(v);
+    if (const char* v = std::getenv("STRATA_POLY_GUESS_CAP")) guess_cap_ = std::max(1, std::atoi(v));
+    const size_t r = (size_t) guess_r_, ne = (size_t) n_expert_, nl = (size_t) n_layer_;
+    std::vector<float> P((size_t) n_embd_ * r);
+    std::mt19937 rng(1);
+    std::normal_distribution<float> nd(0.f, 1.f / std::sqrt((float) r));
+    for (float& v : P) v = nd(rng);
+    guess_P_ = (float*) dmalloc(P.size() * sizeof(float), "scratch");
+    ck(cudaMemcpy(guess_P_, P.data(), P.size() * sizeof(float), cudaMemcpyHostToDevice), "guesses");
+    guess_M_ = (float*) dmalloc(nl * r * ne * sizeof(float), "scratch");
+    ck(cudaMemset(guess_M_, 0, nl * r * ne * sizeof(float)), "guesses");
+    guess_z_ = (float*) dmalloc(8 * nl * 16 * r * sizeof(float), "scratch");
+    guess_pred_ = (float*) dmalloc(8 * nl * 16 * ne * sizeof(float), "scratch");
+    guess_tmp_ = (float*) dmalloc(16 * (r + ne) * sizeof(float), "scratch");   // lin()'s zr and cr
+    h_gscore_ = (float*) hmalloc(8 * nl * 16 * ne * sizeof(float), "pinned memory");
+    guess_ev_.assign(8 * nl, nullptr);
+    for (void*& e : guess_ev_) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        e = ev;
+    }
+    guess_ready_.assign(8 * nl, 0);
+    {
+        cudaStream_t gs = nullptr;
+        ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking), "cudaStreamCreate");
+        guess_st_ = gs;
+        int lo = 0, hi = 0;
+        ck(cudaDeviceGetStreamPriorityRange(&lo, &hi), "stream priorities");
+        cudaStream_t us = nullptr;
+        ck(cudaStreamCreateWithPriority(&us, cudaStreamNonBlocking, lo), "cudaStreamCreate");
+        guess_up_ = us;
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        guess_done_ = ev;
+    }
+    guess_src_.assign(8 * nl, -1);
+    guess_rows_.assign(8 * nl, 0);
+    guess_learn_ = true;
+    std::fprintf(stderr, "strata-poly: learned expert guesses %d MoE layers ahead (r %d, mu %.2f, threshold %.4f; "
+                         "STRATA_POLY_GUESS_LEARN)\n", guess_dist_, guess_r_, guess_mu_, guess_thr_);
+#endif
+}
+
+// In moe(), once the host has layer il's router: its scores teach the guess made for il (guess_truth()), and the raw
+// guess moe_router() left in ahead_dev_ gets its correction and goes to the host for vram_ahead() at the next layer.
+// On guess_st_, while the card computes il's cached experts and the CPU the others; st_ waits for it (guess_join())
+// before the next layer's router writes rl_, xn_ and ahead_dev_ again.
+void Engine::guess_step(int il, int n) {
+#if !defined(STRATA_GPU_METAL)
+    if (il < 0 || il >= n_layer_) return;   // the draft block's call
+    size_t part = 0;
+    for (size_t q = 0; q < 8; ++q)
+        if (ev_ == ev_row_[q]) part = q;
+    {
+        void* const main_st = st_;
+        st_ = guess_st_;
+        guess_truth(il, part, n);
+        ck(cudaEventRecord((cudaEvent_t) guess_done_, cs(st_)), "guesses");
+        st_ = main_st;
+        guess_join_ = true;
+    }
+    // moe_router() left layer j's raw guess in ahead_dev_ under these conditions (its host code runs when a layer graph
+    // is made, not each time it is replayed, so they are worked out again here)
+    const int j = guess_target(il);
+    if (prefetch_k_ <= 0 || n > 16 || j >= n_layer_ || ahead_slots_ <= 0) return;
+    const size_t ne = (size_t) n_expert_, nl = (size_t) n_layer_;
+    const size_t at = part * nl + (size_t) il, gi = part * nl + (size_t) j;
+    float* d = ahead_dev_ + part * 16 * ne;
+    const size_t r = (size_t) guess_r_;
+    // on guess_st_: its inputs are there (the host waited for ev_), and st_ waits for it before it writes them again
+    void* const main_st = st_;
+    st_ = guess_st_;
+    float* zr = guess_tmp_;
+    float* cr = guess_tmp_ + 16 * r;
+    lin(Dev{guess_P_, kTypeF32, n_embd_, guess_r_}, xn_, zr, n);
+    lin(Dev{guess_M_ + (size_t) il * ne * r, kTypeF32, guess_r_, n_expert_}, zr, cr, n);
+    guess_finish(zr, cr, n, guess_r_, n_expert_, d, guess_z_ + at * 16 * r, guess_pred_ + at * 16 * ne, st_);
+    ck(cudaMemcpyAsync(h_gscore_ + gi * 16 * ne, d, (size_t) n * ne * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "guesses");
+    ck(cudaEventRecord((cudaEvent_t) guess_ev_[gi], cs(st_)), "guesses");
+    ck(cudaEventRecord((cudaEvent_t) guess_done_, cs(st_)), "guesses");
+    st_ = main_st;
+    guess_join_ = true;
+    guess_ready_[gi] = n;
+    guess_src_[gi] = il;
+    guess_rows_[gi] = n;
+#else
+    (void) il, (void) n;
+#endif
+}
+
+void Engine::guess_join() {
+#if !defined(STRATA_GPU_METAL)
+    if (!guess_join_) return;
+    guess_join_ = false;
+    ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) guess_done_, 0), "guesses");
+#endif
+}
+
+// The router of layer il has its scores in rl_: the guess made for it (by guess_src_) learns from them.
+void Engine::guess_truth(int il, size_t part, int n) {
+#if !defined(STRATA_GPU_METAL)
+    const size_t at = part * (size_t) n_layer_ + (size_t) il;
+    const int src = guess_src_[at];
+    if (src < 0) return;
+    guess_src_[at] = -1;
+    if (guess_rows_[at] != n) return;
+    const size_t s = part * (size_t) n_layer_ + (size_t) src, ne = (size_t) n_expert_;
+    guess_learn(guess_z_ + s * 16 * guess_r_, n, guess_r_, guess_M_ + (size_t) src * guess_r_ * ne, n_expert_, rl_,
+                guess_pred_ + s * 16 * ne, guess_mu_, st_);
+    ++guess_learned_;
+#else
+    (void) il, (void) part, (void) n;
+#endif
 }
 
 bool Engine::up_busy() const { return up_last_ && cudaEventQuery((cudaEvent_t) up_last_) == cudaErrorNotReady; }
@@ -6329,6 +6551,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     Clock::time_point t0 = Clock::now();
     ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
     stats_.route_wait_ms += ms_since(t0);
+    if (guess_learn_ && !block_pass_) guess_step(il, n);
+    struct GuessJoin {
+        Engine& e;
+        ~GuessJoin() { e.guess_join(); }
+    } guess_join_at_end{*this};
     if (block_pass_) route_block(il, h_rl_, n);
     if (pool_ && prompt_rows_ >= 4096 && !block_pass_) {
         rekeep();
@@ -6747,6 +6974,11 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
     Clock::time_point t0 = Clock::now();
     ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
     stats_.route_wait_ms += ms_since(t0);
+    if (guess_learn_ && !block_pass_) guess_step(il, n);
+    struct GuessJoin {
+        Engine& e;
+        ~GuessJoin() { e.guess_join(); }
+    } guess_join_at_end{*this};
     if (block_pass_) route_block(il, h_rl_, n);
     if (pool_ && prompt_rows_ >= 4096 && !block_pass_) {
         if (pending.active) {
@@ -8224,6 +8456,7 @@ void Engine::build_mirror() {
         }
     }
     prefetch_k_ = kAheadGuesses;   // moe_router() scores the next layer's router
+    guess_setup();
 #endif
 }
 

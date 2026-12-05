@@ -308,6 +308,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                       ${_strata_gpu_include_directories})
   target_link_libraries(poly_norm_q8_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
                                                   ${_strata_gpu_runtime_target})
+  # the learned expert guesses' kernels (STRATA_POLY_GUESS_LEARN) against the host, and their loop learning a router
+  add_executable(poly_guess_learn_test src/poly/guess_learn_test.cu src/poly/kernels.cu)
+  target_include_directories(poly_guess_learn_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                          ${_strata_gpu_include_directories})
+  target_link_libraries(poly_guess_learn_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  add_test(NAME poly_guess_learn_test COMMAND poly_guess_learn_test)
+  set_tests_properties(poly_guess_learn_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # a prompt batch's products with few outputs against the same sums on the host; needs a card, run by hand
   add_executable(poly_gemm_small_test src/poly/gemm_small_test.cu src/poly/kernels.cu)
   target_include_directories(poly_gemm_small_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
