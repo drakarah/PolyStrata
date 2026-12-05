@@ -42440,6 +42440,41 @@
    "retired_in": "0.2.16"
   },
   {
+   "name": "STRATA_QUANT_NVFP4_X4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/quant/dispatch.cpp",
+     "line": 91,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/models/inkling.md"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "kernels/cpu",
+   "note": "0: no four-row NVFP4 CPU kernel (the one-row one, the same bits)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RAM_ADAPT",
    "backends": [
     "cuda-hip"
