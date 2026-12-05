@@ -185,4 +185,18 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
 void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
 #endif
 
+// ---- The MTP draft head screened by a 2-bit copy of the output matrix ----
+
+/// Bytes of the 2-bit copy of n_rows rows of 2,048 (640 a row).
+size_t q4_head2_bytes(int64_t n_rows);
+/// Bytes of the scratch q4_head2_pick() takes.
+size_t q4_head2_scratch_bytes(int64_t n_rows);
+/// The copy of n_rows Q6_K rows of n_in (2,048) values: 2-bit levels, an FP16 scale a 32 values.
+void q4_head2_pack(const void* head_q6k, int n_in, int64_t n_rows, void* copy, void* stream);
+/// The guess for the head's input x (2,048 floats): every row scored from the copy, the ones within 5 of the best
+/// (64 at most) from the Q6_K rows, the best of those into *out with its softmax probability, the other rows at
+/// their copy's scores.  *out may be mapped host memory.
+void q4_head2_pick(const void* copy, const void* head_q6k, const float* x, int64_t n_rows, void* scratch,
+                   Likeliest* out, void* stream);
+
 }  // namespace strata::poly

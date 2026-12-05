@@ -38,7 +38,9 @@ Useful options:
   `--mtp off` or `--no-draft` to disable it (`--no-draft` in the run config). Pass `--drafter dflash2` on Windows / Linux
   (CUDA & HIP) or macOS (Apple Silicon Metal) to fetch the optional DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`,
   790 MB, passed via `--draft-model`). On Metal, DFlash2 defaults to `Q8_0` weights (542 MiB VRAM); set
-  `STRATA_POLY_DF2_QUANT=q4_0` for `Q4_0` (414 MiB VRAM).
+  `STRATA_POLY_DF2_QUANT=q4_0` for `Q4_0` (414 MiB VRAM). On CUDA and HIP the MTP block picks its guesses from a
+  2-bit copy of the output matrix (152 MiB of VRAM): every token of the vocabulary, the best rows scored again exactly.
+  A guess never changes the answer; `STRATA_QWEN4_DRAFT_HEAD2=0` guesses among the first 131,072 tokens only, as before.
 - **Long-context sparse KV offload (`--basinkv`):** opt-in BasinKV sparse KV offload (`--basinkv`, off by default) keeps
   a fixed `2,048`-token FP16 hot slab in VRAM (`62–122 MiB` total GPU KV at 128K, `84–204 MiB` at 256K) and streams
   top-scoring cold blocks from pinned RAM, passing 100% of NIAH checks through 256K on RTX 4090 D (`UD-IQ2_XS`). See
