@@ -110,6 +110,9 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+/// For tests: false makes q4_qsa_attend() take the general batch kernel for eight query heads a KV head too, the
+/// code the eight-head instance stands in for, so the two can be compared bit for bit (default true).
+void q4_qsa_attend_g8(bool on);
 
 // ---- 4. MTP (blk.40) Input Fusion ----
 
@@ -183,6 +186,57 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
 /// Bitwise identical to mul_sigmoid(att, qg + head_dim, head_dim, rows * n_head, 2 * head_dim, false) followed by
 /// native_quantize_q8_1(att, q8, n_head * head_dim, rows).
 void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
+
+// ---- 7. Opt-in Looped Qwen4 Cross-Pass Bridge Kernels (v3 & Open-Channel v4 delta_rms_match) ----
+
+/// Prepares HCWorkspaceEntry inputs for [rows, hc, n_embd]:
+///   ns[t, c] = rms_norm(s_prev[t, c], w_norm_s[c], eps)
+///   na[t, c] = rms_norm(anchor[t, c], w_norm_a[c], eps)
+///   cat_in[t, 0..hc*n_embd-1] = ns[t], cat_in[t, hc*n_embd..2*hc*n_embd-1] = na[t]
+///   stats[(t*hc+c)*2 + 0] = rms(anchor[t, c])
+///   stats[(t*hc+c)*2 + 1] = s_hat_mul_ref_rms ? rms(anchor[t, c]) : rms(anchor[t, c]) / rms(ns[t, c])
+void q4_loop_entry_prep(const float* anchor, const float* s_prev,
+                        const float* w_norm_s, const float* w_norm_a,
+                        float* cat_in, float* stats,
+                        int n_embd, int hc, int rows, float eps, bool s_hat_mul_ref_rms, void* stream);
+
+/// Combines HCWorkspaceEntry low-rank projection output `delta` [rows, hc * n_embd] with `anchor` and `ns` (first half
+/// of `cat_in`):
+///   s_hat = ns * stats[1]
+///   delta_eff = delta_rms_match ? delta * (stats[0] / rms(delta)) : delta
+///   out = anchor + gs_tanh * (s_hat - anchor) + gm_eff * delta_eff
+void q4_loop_entry_combine(const float* anchor, const float* cat_in, const float* delta, const float* stats,
+                           const float* gs_tanh, const float* gm_eff, float* out,
+                           int n_embd, int hc, int rows, float eps, bool delta_rms_match, void* stream);
+
+/// Applies HCCrossPassMixer low-rank residual bridge in place on `x_io` [rows, hc * n_embd]:
+///   delta_eff = delta_rms_match ? delta * (rms(x_io) / rms(delta)) : delta
+///   x_io = one_plus_dk_eff * x_io + gamma_eff * delta_eff
+void q4_loop_mixer_combine(float* x_io, const float* delta,
+                           const float* one_plus_dk_eff, const float* gamma_eff,
+                           int n_embd, int hc, int rows, float eps, bool delta_rms_match, void* stream);
+
+/// Applies optional inference-time LoopCD-Hidden extrapolation in place on `s_final` [rows, hc * n_embd]:
+///   ext = s_final + omega * (s_final - s_ref)
+///   s_final = rms_match(ext, s_final)   (per-stream [n_embd] when per_stream=true, else global [hc*n_embd])
+void q4_loop_cd_hidden(float* s_final, const float* s_ref, float omega,
+                       int n_embd, int hc, int rows, bool per_stream, float eps, void* stream);
+#endif
+
+#if !defined(STRATA_GPU_METAL)
+// ---- The MTP draft head screened by a 2-bit copy of the output matrix (CUDA, HIP; qwen4.cu) ----
+
+/// Bytes of the 2-bit copy of n_rows rows of 2,048 (640 a row).
+size_t q4_head2_bytes(int64_t n_rows);
+/// Bytes of the scratch q4_head2_pick() takes.
+size_t q4_head2_scratch_bytes(int64_t n_rows);
+/// The copy of n_rows Q6_K rows of n_in (2,048) values: 2-bit levels, an FP16 scale a 32 values.
+void q4_head2_pack(const void* head_q6k, int n_in, int64_t n_rows, void* copy, void* stream);
+/// The guess for the head's input x (2,048 floats): every row scored from the copy, the ones within 5 of the best
+/// (64 at most) from the Q6_K rows, the best of those into *out with its softmax probability, the other rows at
+/// their copy's scores.  *out may be mapped host memory.
+void q4_head2_pick(const void* copy, const void* head_q6k, const float* x, int64_t n_rows, void* scratch,
+                   Likeliest* out, void* stream);
 #endif
 
 }  // namespace strata::poly

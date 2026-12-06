@@ -71,6 +71,7 @@ void Qwen35::check_draft_block() {
 }
 
 void Qwen35::load_geometry() {
+    check_tu_abi("qwen35");
     gdn_mma_.capture_request();
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
@@ -1224,7 +1225,7 @@ void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const
 void Qwen35::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                         bool whole, float* out, float* ml_out, bool fd) {
     const float scale = 1.f / std::sqrt((float) head_dim_);
-    const bool q8 = codes_read();
+    const bool q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
     const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
     if (n >= kStageRows) {
         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
