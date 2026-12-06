@@ -192,7 +192,9 @@ __device__ __forceinline__ void i8m_cp_wait() {
 #define I8M_WMMA 0
 #define I8M_DOT4 1
 #elif defined(__HIPCC__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || \
-                             defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
+                             defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || defined(__gfx1010__))
+// gfx1010 (RDNA1) has no dot instructions: its __dp4a is the SDWA sequence (hip_compat/intrinsics.hpp), and the host takes
+// this body for it under STRATA_AMD_COMMUNITY_TUNING (amd_community.hpp, i8mma_gfx1010())
 #define I8M_DOT4 1
 #else
 #define I8M_DOT4 0
@@ -1284,15 +1286,15 @@ I8mCard i8m_card() {
     if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return I8mCard{};
     std::lock_guard<std::mutex> lock(mu);
 #if defined(__HIPCC__)
-    // HIP: RDNA3's and RDNA4's matrix cores (i8m_wmma), arch 1100 or 1200, and RDNA2's dot4 (I8M_DOT4), arch 1030; any
-    // other AMD card has no pass of the kernel
+    // HIP: RDNA3's and RDNA4's matrix cores (i8m_wmma), arch 1100 or 1200, and RDNA2's dot4 (I8M_DOT4), arch 1030, which
+    // gfx1010 takes too under STRATA_AMD_COMMUNITY_TUNING; any other AMD card has no pass of the kernel
     if (!known[dev].read) {
         I8mCard c;
         c.read = true;
         cudaDeviceProp p;
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
             c.arch = gfx_arch_is_gfx12_wmma(p.gcnArchName) ? 1200 : gfx_arch_is_gfx11_wmma(p.gcnArchName) ? 1100
-                   : gfx_arch_is_rdna2(p.gcnArchName) ? 1030 : 0;
+                   : gfx_arch_is_rdna2(p.gcnArchName) || strata::amd_community::i8mma_gfx1010(p.gcnArchName) ? 1030 : 0;
             c.shared = (size_t) p.sharedMemPerBlock;
             c.shared_sm = (size_t) p.maxSharedMemoryPerMultiProcessor;
         }

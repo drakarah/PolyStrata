@@ -1,6 +1,6 @@
 // include/strata/core/amd_community.hpp - the AMD changes that came from the community and that we have no card to test.
 //
-// Six changes, one switch.  STRATA_AMD_COMMUNITY_TUNING is on unless it is set to 0 (or "off"/"false"/"no").  Each change
+// Seven changes, one switch.  STRATA_AMD_COMMUNITY_TUNING is on unless it is set to 0 (or "off"/"false"/"no").  Each change
 // is limited to the card or the exact library build it was made for, so nothing here touches any other card:
 //
 //   1. gfx1010 (RX 5700 / 5700 XT) integer dot product: the SDWA byte-select sequence gfx1012 already used instead of the portable
@@ -19,6 +19,10 @@
 //   6. gfx1010: the multi-column MMVQ's B6 layout at 4 rows (STRATA_B6_MMVQ_ROWS=4) and the transposed warp sums (STRATA_TSUM=1)
 //      by default, and the RDNA1 Q6_K product (5) keeps the Q6_K products with them.  Both are bitwise the same as the default
 //      layout; a value the user sets for either variable wins.
+//   7. gfx1010: a prompt's quantized products (MMQ: the experts and the projections, 32 rows or more) on the int8 kernel RDNA2
+//      runs (i8_mma.cuh, its dot4 body, the dot products the SDWA sequence of 1) in place of dequantizing each matrix to halves
+//      for a rocBLAS product.  The int8 kernel is the default of every other card that has it (CUDA Ampere and newer, RDNA2,
+//      RDNA3, RDNA4); its activations are int8 a 32 values where the halves keep 11 bits.  STRATA_PF_I8MMA=0 keeps the halves.
 //
 // The tables take effect only through the existing loader (src/prefill/rocblas_tuning.hpp), which refuses a table whose architecture
 // or full rocBLAS version string differs from the running library's; with the switch off the community tables are not loaded either.
@@ -93,6 +97,11 @@ inline bool mmvq_gfx1010(const char* gcn_arch) {
     return tuning_on() && strata::kernels::gfx_arch_is(gcn_arch, "gfx1010");
 }
 
+/// Do a prompt's quantized products take the int8 kernel (RDNA2's dot4 body) on this device?  gfx1010 only, with the switch on.
+inline bool i8mma_gfx1010(const char* gcn_arch) {
+    return tuning_on() && strata::kernels::gfx_arch_is(gcn_arch, "gfx1010");
+}
+
 /// The one engine-log line.  Empty for every card the changes do not concern (anything but gfx1010 and gfx1030), so other cards log nothing.
 inline std::string startup_line(const char* gcn_arch) {
     const bool g1010 = strata::kernels::gfx_arch_is(gcn_arch, "gfx1010");
@@ -108,7 +117,8 @@ inline std::string startup_line(const char* gcn_arch) {
         else
             s += "gfx1010 dot4 uses the SDWA sequence (#4855, community-tested only); the Q6_K products use the RDNA1 kernel "
                  "(STRATA_Q6K_RDNA1=0 keeps the generic one) and the other K-quant and Q8_0 products B6 at 4 rows and "
-                 "TSUM (STRATA_B6_MMVQ_ROWS / STRATA_TSUM override); community-tested only";
+                 "TSUM (STRATA_B6_MMVQ_ROWS / STRATA_TSUM override); a prompt's quantized products the int8 kernel "
+                 "(STRATA_PF_I8MMA=0 keeps the halves); community-tested only";
     } else if (!g1030) {   // gfx1031 / gfx1032: only the selector default applies
         s += tuning_on() ? "on: the simt2 QSA selector is the default (STRATA_SELECT_SIMT=0 or 1 overrides) (#3073, community-tested only)"
                          : "off: the selector keeps the warp kernel";

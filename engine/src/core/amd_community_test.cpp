@@ -110,6 +110,14 @@ int main() {
     CHECK(!ac::mmvq_gfx1010("gfx1010"));
     unset(kSwitch);
 
+    // a prompt's quantized products on the int8 kernel: gfx1010 only, and only with the switch on
+    unset(kSwitch);
+    CHECK(ac::i8mma_gfx1010("gfx1010") && !ac::i8mma_gfx1010("gfx1012") && !ac::i8mma_gfx1010("gfx1030") &&
+          !ac::i8mma_gfx1010("gfx1201") && !ac::i8mma_gfx1010(nullptr));
+    put(kSwitch, "0");
+    CHECK(!ac::i8mma_gfx1010("gfx1010"));
+    unset(kSwitch);
+
     // the log line: only gfx1010 / gfx103x, and it says what the switch does
     unset(kSwitch);
     CHECK(ac::startup_line("gfx1201").empty());
