@@ -153,7 +153,10 @@ no NVIDIA card PolyStrata can use, the AMD card is chosen by itself; with both, 
   use) and a 1,024 MiB margin, whichever of the two takes more, for each card on its own (logged once per card:
   `other programs hold N MiB of card D`; the counter is read again at most once a second). `STRATA_WDDM_OTHERS=0`
   leaves that out (`STRATA_WDDM_BUDGET=0` turns off only the budget's share), and `STRATA_WDDM_MARGIN_MIB=N` sets
-  the margin.
+  the margin. With `--vram-pool` the margin is `--vram-reserve-mib` (256 MiB at least) and nothing else: the 1,024 MiB
+  margin is left out unless `STRATA_WDDM_MARGIN_MIB` is set, and the pool's pressure guard holds to the reserve rather
+  than a 1 GiB floor. On an RX 5700 XT 8 GB with Qwen4-35B-A3B that put 2,025 experts in VRAM instead of 1,717, with the
+  same peak shared GPU memory (1,489 MiB at a 32K prompt).
 - **Pinned expert arena (#3431):** the HIP runtime gives each page-locked range of the arena a second address for the GPU, and
   it takes any pointer of the process inside that range for the arena. Through engine 0.1.54 about one start in ten on an RX
   7900 XTX had the engine thread's stack there (the same symptom was reported on an R9700): every long prompt was then read
