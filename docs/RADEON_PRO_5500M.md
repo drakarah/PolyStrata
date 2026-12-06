@@ -62,7 +62,8 @@ Three changes, each one the same products as before (checked as described), so t
    (a standalone harness that is not in this tree, every output) and by `mmvq_multi_parity` (148,480 outputs, 0 differ, its control still finds the
    other layout's differences), and deterministic (406 million outputs over 300 launches a shape, half of them beside
    a busy second stream, 0 differ from the first). `STRATA_Q6K_RDNA1=0` turns it off; `=1` takes it on any gfx10
-   card (unmeasured there).
+   card. gfx1010 (RX 5700 / 5700 XT) takes it by default under `STRATA_AMD_COMMUNITY_TUNING` (see
+   [AMD_HIP.md](AMD_HIP.md), community-made changes).
 
    The engine's greedy answers: with the experts frozen (`STRATA_FREEZE_EXPERTS=1`) the same tokens as the build
    before at window 1, and at window 8 in most runs; some window-8 runs take another token at a near tie (token 44
