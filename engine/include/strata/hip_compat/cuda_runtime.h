@@ -108,6 +108,9 @@
 // (src/core/device.cu; STRATA_WDDM_BUDGET=0: hipMemGetInfo as it is).
 namespace strata::hip_compat {
 hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
+// --vram-pool: its --vram-reserve-mib is the one margin, so mem_get_info() leaves out its own (STRATA_WDDM_MARGIN_MIB,
+// when that is not set) from here on, for the whole process.  What other programs hold is still left out.
+void pool_owns_margin();
 }
 #define cudaMemGetInfo ::strata::hip_compat::mem_get_info
 #else

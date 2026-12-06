@@ -1369,7 +1369,11 @@ VramBudgetConfig Engine::vram_budget_config() const {
     }
     cfg.reserve_bytes = (uint64_t) std::max(shrink_reserve_mib + rec_room_mib_, 0) << 20;
     cfg.grow_reserve_bytes = (uint64_t) std::max(full_reserve_mib + rec_room_mib_, 0) << 20;
-    cfg.wddm_floor_bytes = kDefaultWddmVramFloorBytes;
+    // A claimed pool's margin is --vram-reserve-mib (256 MiB at least): the 1 GiB floor was put in without a
+    // measurement, and the pool's own (PR 143, RX 5700 XT, Windows 11, a 34K prompt at 262K context) found 256 MiB
+    // enough: peak shared GPU memory 648 MiB at 256, 384 and 512 MiB, as with a 2 GiB reserve and no pool.  Over it,
+    // the guard gave back ~690 MiB of experts after every load and kept ~2 GiB of the card unused.
+    cfg.wddm_floor_bytes = pool_on_ && pool_claimed_ ? kPoolMinMarginBytes : kDefaultWddmVramFloorBytes;
     cfg.arena_hysteresis_bytes = kArenaPiece;
     cfg.poll_interval_ms = kDefaultVramPollIntervalMs;
 #ifdef _WIN32
@@ -4303,6 +4307,9 @@ void Engine::load(const Options& o) {
     if (opt_.vram_pool && !pool_on_)
         std::fprintf(stderr, "strata-poly: --vram-pool needs VMM and growing attention caches: off\n");
     if (pool_on_) pg_ = up_to(size_t(2) << 20, grain_);
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    if (pool_on_) strata::hip_compat::pool_owns_margin();   // --vram-reserve-mib is the margin (vram_budget_config())
+#endif
 
     // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
     const TensorInfo* te = gg_->find("token_embd.weight");

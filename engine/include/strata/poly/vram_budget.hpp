@@ -9,6 +9,7 @@
 namespace strata::poly {
 
 inline constexpr uint64_t kDefaultWddmVramFloorBytes = uint64_t(1) << 30;      // 1 GiB WDDM safety floor
+inline constexpr uint64_t kPoolMinMarginBytes = uint64_t(256) << 20;          // --vram-pool: the least margin
 inline constexpr uint64_t kDefaultArenaHysteresisBytes = uint64_t(64) << 20;  // 64 MiB hysteresis band
 inline constexpr int64_t kDefaultVramPollIntervalMs = 120;                    // rate-limit DXGI/CUDA polls
 
