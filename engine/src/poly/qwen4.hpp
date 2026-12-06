@@ -82,6 +82,9 @@ protected:
     int streams() const override { return hc_; }
     void reset_call() override;
     void begin_step(const int32_t* tokens, int n) override;
+#if !defined(STRATA_GPU_METAL)
+    void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead; not on Metal
+#endif
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -258,6 +261,18 @@ private:
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
+#if !defined(STRATA_GPU_METAL)   // the --ple-direct reader's read-ahead (the reader is not on Metal)
+    /// The direct PLE reader's rows of `token` at `pos`, the verify window's token at pos - pos_, asked for while
+    /// the guesses after it are drafted: the reads land in the reader's row cache, and the window's own read in
+    /// prepare_ple() takes them from there.  Rows only; nothing the model computes changes.
+    void ple_read_ahead(int32_t token, int64_t pos);
+    /// Waits for the reads ple_read_ahead() asked for (before the window's own read, and before the reader closes).
+    void ple_drain_ahead();
+    /// A prompt's rows read ahead (read_begins()): the chunks from ple_pr_next_ up to `to` (positions) asked for.
+    void ple_prompt_issue(int64_t to);
+    /// Waits for the prompt chunks that start before `end` (all of them: INT64_MAX).
+    void ple_prompt_drain(int64_t end);
+#endif
     void ple(Block& B, int n);
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
@@ -329,6 +344,25 @@ private:
     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
 #endif
     uint8_t* h_ple_raw_ = nullptr;   ///< pinned [rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
+#if !defined(STRATA_GPU_METAL)
+    static constexpr int kPleAhead = 8;                          ///< a window's tokens read ahead at most
+    std::vector<uint8_t> ple_ahead_raw_;                         ///< kPleAhead tokens' rows, the reads' landing place
+    strata::ngram::PleReader::Ticket ple_ahead_tk_[kPleAhead];   ///< the reads ple_read_ahead() has out
+    int32_t ple_ahead_tok_[kPleAhead] = {};                      ///< the window's tokens read ahead, from pos_
+    int ple_ahead_n_ = 0;                                        ///< tickets out
+    int ple_ahead_next_ = 0;                                     ///< the window's next token to read ahead
+    bool ple_ahead_ = true;                                      ///< STRATA_QWEN4_PLE_AHEAD=0: off
+    struct PleChunk {
+        int64_t p0 = 0;                           ///< its first position
+        strata::ngram::PleReader::Ticket tk;
+        std::vector<uint8_t> raw;                 ///< the reads' landing place
+    };
+    static constexpr int kPleChunk = 1024;        ///< a prompt's tokens a chunk of reads (read_begins())
+    static constexpr int kPleAheadToks = 4096;    ///< a prompt's tokens asked for ahead of the call being read
+    std::vector<PleChunk> ple_pr_;                ///< a prompt's chunks asked for and not yet waited for
+    std::vector<int32_t> ple_pr_tok_;             ///< the read's tokens (images as ple_img_), from ple_pr_pos0_
+    int64_t ple_pr_pos0_ = 0, ple_pr_next_ = 0;   ///< the read's first position, and the next one to ask for
+#endif
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     std::vector<std::array<int32_t, kPleRing>> ple_ring_;
     std::vector<int64_t> ple_idx_;
