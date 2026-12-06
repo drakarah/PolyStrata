@@ -1,6 +1,6 @@
 // include/strata/core/amd_community.hpp - the AMD changes that came from the community and that we have no card to test.
 //
-// Five changes, one switch.  STRATA_AMD_COMMUNITY_TUNING is on unless it is set to 0 (or "off"/"false"/"no").  Each change
+// Six changes, one switch.  STRATA_AMD_COMMUNITY_TUNING is on unless it is set to 0 (or "off"/"false"/"no").  Each change
 // is limited to the card or the exact library build it was made for, so nothing here touches any other card:
 //
 //   1. gfx1010 (RX 5700 / 5700 XT) integer dot product: the SDWA byte-select sequence gfx1012 already used instead of the portable
@@ -16,6 +16,9 @@
 //   5. gfx1010 (RX 5700 / 5700 XT): the RDNA1 Q6_K product (native_mmvq.cu, q6k_rdna1, written for gfx1011 / gfx1012) by default.
 //      Bitwise the generic kernels' output (each output's sums in the same order); on gfx1010 its dot product is the SDWA one.
 //      STRATA_Q6K_RDNA1=0 keeps the generic kernels whatever this switch says.
+//   6. gfx1010: the multi-column MMVQ's B6 layout at 4 rows (STRATA_B6_MMVQ_ROWS=4) and the transposed warp sums (STRATA_TSUM=1)
+//      by default, and the RDNA1 Q6_K product (5) keeps the Q6_K products with them.  Both are bitwise the same as the default
+//      layout; a value the user sets for either variable wins.
 //
 // The tables take effect only through the existing loader (src/prefill/rocblas_tuning.hpp), which refuses a table whose architecture
 // or full rocBLAS version string differs from the running library's; with the switch off the community tables are not loaded either.
@@ -85,6 +88,11 @@ inline bool q6k_rdna1_gfx1010(const char* gcn_arch) {
     return tuning_on() && strata::kernels::gfx_arch_is(gcn_arch, "gfx1010");
 }
 
+/// Are B6 at 4 rows and TSUM the multi-column MMVQ's defaults on this device?  gfx1010 only, with the switch on.
+inline bool mmvq_gfx1010(const char* gcn_arch) {
+    return tuning_on() && strata::kernels::gfx_arch_is(gcn_arch, "gfx1010");
+}
+
 /// The one engine-log line.  Empty for every card the changes do not concern (anything but gfx1010 and gfx1030), so other cards log nothing.
 inline std::string startup_line(const char* gcn_arch) {
     const bool g1010 = strata::kernels::gfx_arch_is(gcn_arch, "gfx1010");
@@ -99,7 +107,8 @@ inline std::string startup_line(const char* gcn_arch) {
             s += "set to 0, but this gfx1010 build has the SDWA dot4 compiled in; rebuild with -DSTRATA_AMD_COMMUNITY_TUNING=OFF to drop it";
         else
             s += "gfx1010 dot4 uses the SDWA sequence (#4855, community-tested only); the Q6_K products use the RDNA1 kernel "
-                 "(STRATA_Q6K_RDNA1=0 keeps the generic one; community-tested only)";
+                 "(STRATA_Q6K_RDNA1=0 keeps the generic one) and the other K-quant and Q8_0 products B6 at 4 rows and "
+                 "TSUM (STRATA_B6_MMVQ_ROWS / STRATA_TSUM override); community-tested only";
     } else if (!g1030) {   // gfx1031 / gfx1032: only the selector default applies
         s += tuning_on() ? "on: the simt2 QSA selector is the default (STRATA_SELECT_SIMT=0 or 1 overrides) (#3073, community-tested only)"
                          : "off: the selector keeps the warp kernel";
