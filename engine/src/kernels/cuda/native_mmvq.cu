@@ -29,6 +29,7 @@
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/amd_community.hpp"   // (read only: tuning_on())
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -4047,7 +4048,9 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 // A standalone harness, q6test, not in this tree (Tiel Coder's real Q6_K matrices, 1-8 columns, every output compared bit for bit with native_mmvq): the
 // 248,320-row head 3.45 -> 2.71 ms at one column, 6.69 -> 3.79 ms at four, 12.3 -> 5.8 ms at eight; a 2048 x 8192
 // projection 100 -> 91 us, 219 -> 128 us, 410 -> 186 us.  STRATA_Q6K_RDNA1=0 keeps the generic kernels; =1 takes
-// this one on any gfx10 card (gfx1010 has no dot instruction and falls back to the SDWA one: unmeasured).
+// this one on any gfx10 card.  gfx1010 (no dot instruction: the SDWA one) takes it by default while
+// STRATA_AMD_COMMUNITY_TUNING is on: on an RX 5700 XT Qwen4-35B-A3B's 248,320-row head 1,368 -> 1,228 us at one column,
+// 1,762 -> 1,287 at two, 2,258 -> 1,428 at three, 2,797 -> 1,728 at four, the outputs' bits the same.
 namespace {
 
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t q6r_rsrc(const void* p, unsigned bytes) {
@@ -4197,7 +4200,8 @@ bool q6k_rdna1_on() {
         cudaDeviceProp p;
         bool ok = false;
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32 && std::strncmp(p.gcnArchName, "gfx10", 5) == 0)
-            ok = env == 1 || gfx_arch_is(p.gcnArchName, "gfx1011") || gfx_arch_is(p.gcnArchName, "gfx1012");
+            ok = env == 1 || gfx_arch_is(p.gcnArchName, "gfx1011") || gfx_arch_is(p.gcnArchName, "gfx1012") ||
+                 (strata::amd_community::tuning_on() && gfx_arch_is(p.gcnArchName, "gfx1010"));
         (void) cudaGetLastError();
         on[dev] = ok ? 1 : -1;
     }

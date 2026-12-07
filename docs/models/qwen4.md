@@ -227,6 +227,14 @@ All numbers below were measured directly on `strata-poly` with greedy decoding u
 | Apple M5 Ultra (256 GB, macOS 27.2.1) | Metal | UD-Q4_K_XL | 8K → 256K NIAH | `--no-draft` (FP16 KV) | 1,235.0 (256K) | 63.8 / 77.7 / 92.0 / 87.1 / 75.3 | 100% PASS (8K/32K/64K/128K/256K; 256K `AMBER-4921`) |
 | AMD HIP (not yet measured on hardware) | HIP | — | — | ROCm `10.2.0a20260930` build verified | — | — | Compiled and linked cleanly; not yet run on physical AMD GPU |
 
+## RX 5700 / 5700 XT (gfx1010)
+
+- Decode: the Q6_K products (the output head among them) take the RDNA1 Q6_K kernel written for gfx1011 / gfx1012
+  ([RADEON_PRO_5500M.md](../RADEON_PRO_5500M.md)), whose dot product is the SDWA one there. On an RX 5700 XT
+  (Windows 11, ROCm 7.2) the 248,320-row head took 1,228 / 1,287 / 1,428 / 1,728 us at 1 / 2 / 3 / 4 columns, against
+  1,368 / 1,762 / 2,258 / 2,797 with the generic kernels, the same output bits. `STRATA_Q6K_RDNA1=0` or
+  `STRATA_AMD_COMMUNITY_TUNING=0` keeps the generic kernels.
+
 ## Prompt reads on a card that holds few of the experts
 
 On an 8 GB card a prompt of 2,048 tokens copies almost every routed expert the card does not hold to the card once a
