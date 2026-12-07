@@ -102,6 +102,14 @@ int main() {
     CHECK(!ac::q6k_rdna1_gfx1010("gfx1010"));
     unset(kSwitch);
 
+    // B6 at 4 rows and TSUM: defaults on gfx1010 only, and only with the switch on
+    unset(kSwitch);
+    CHECK(ac::mmvq_gfx1010("gfx1010") && !ac::mmvq_gfx1010("gfx1012") && !ac::mmvq_gfx1010("gfx1030") &&
+          !ac::mmvq_gfx1010("gfx1201") && !ac::mmvq_gfx1010(nullptr));
+    put(kSwitch, "off");
+    CHECK(!ac::mmvq_gfx1010("gfx1010"));
+    unset(kSwitch);
+
     // the log line: only gfx1010 / gfx103x, and it says what the switch does
     unset(kSwitch);
     CHECK(ac::startup_line("gfx1201").empty());

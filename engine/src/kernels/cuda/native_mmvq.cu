@@ -1497,12 +1497,40 @@ struct SmallTraits<MXFP4Block, 4> {
 bool g_multi_exact = true;   // until the upstream layout is timed on an idle GPU (plan rule: default only what is measured)
 // B6 STRATA_B6_MMVQ_ROWS (lab, default 0 = off): see native_mmvq_set_b6_rows
 // read at first use (not at load): a per-architecture default set at start (nv_defaults.hpp) must be seen
+// gfx1010 (RX 5700 / 5700 XT) under STRATA_AMD_COMMUNITY_TUNING (amd_community.hpp, mmvq_gfx1010()): B6 at 4 rows and TSUM
+// are its defaults, both bitwise the same; the device the process first asks about decides (one card, or a layer split of
+// the same cards).  Never on CUDA.
+static bool mmvq_gfx1010_defaults() {
+#if defined(__HIPCC__)
+    static const bool on = [] {
+        int dev = 0;
+        cudaDeviceProp p;
+        const bool g = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                       strata::amd_community::mmvq_gfx1010(p.gcnArchName);
+        (void) cudaGetLastError();
+        return g;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 int g_b6_rows = -1;
-int b6_rows_mode() { if (g_b6_rows < 0) { const char* v = std::getenv("STRATA_B6_MMVQ_ROWS"); g_b6_rows = v ? std::atoi(v) : 0; } return g_b6_rows; }
+int b6_rows_mode() {
+    if (g_b6_rows < 0) {
+        const char* v = std::getenv("STRATA_B6_MMVQ_ROWS");
+        g_b6_rows = v ? std::atoi(v) : (mmvq_gfx1010_defaults() ? 4 : 0);
+    }
+    return g_b6_rows;
+}
 
-// S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
+// S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same;
+// unset, gfx1010's default (mmvq_gfx1010_defaults())
 static bool s26_tsum_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_TSUM");
+        return v ? v[0] == '1' : mmvq_gfx1010_defaults();
+    }();
     return on;
 }
 
@@ -4226,7 +4254,9 @@ void q6k_rdna1_n(const void* w, const void* x, float* y, int n_in, int n_out, cu
 
 // true when it ran
 bool q6k_rdna1(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if ((ncols > 1 && !g_multi_exact) || g_b6_rows > 0 || s26_tsum_on() || !q6k_rdna1_on()) return false;
+    // it gives way to B6 and TSUM (the same bits either way), except on gfx1010, where it is the fastest of the three
+    if ((ncols > 1 && !g_multi_exact) || !q6k_rdna1_on()) return false;
+    if ((b6_rows_mode() > 0 || s26_tsum_on()) && !mmvq_gfx1010_defaults()) return false;
     // buffer offsets are 32-bit and the record count an int
     if (std::size_t(n_out) * std::size_t(n_in / 256) * sizeof(Q6KBlock) > std::size_t(INT32_MAX)) return false;
     const auto s = static_cast<cudaStream_t>(stream);
