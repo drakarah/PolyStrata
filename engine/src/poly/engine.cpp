@@ -31,6 +31,10 @@
 #include "strata/core/conversation_memory.hpp"
 #include "strata/gpu/metal.hpp"
 #endif
+#if defined(STRATA_USE_HIP)
+#include "strata/core/amd_community.hpp"   // (read only: tuning_on())
+#include "strata/kernels/gfx_arch.hpp"
+#endif
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/platform/memory.hpp"
@@ -5132,6 +5136,18 @@ void Engine::alloc() {
 #endif
         tab_ = (int32_t*) dmalloc(tab, "scratch");
         h_tab_ = (int32_t*) hmalloc(tab, "pinned memory");
+#if defined(STRATA_USE_HIP)
+        // gfx1010 (RX 5700 / 5700 XT), while STRATA_AMD_COMMUNITY_TUNING is on: a prompt batch's cached experts in one int8
+        // launch a class of rows (Mmq::mul_at()), as Inkling 2 on Turing, in place of a launch a run of adjacent slots
+        // (10 to 50 a layer for Qwen4-35B-A3B under --vram-pool).  RX 5700 XT, 6,000 tokens: 490 -> 499 tokens/s.  A row's
+        // product does not depend on its launch.  STRATA_POLY_EXPERT_TILES=0 keeps the runs.
+        if (const char* v = std::getenv("STRATA_POLY_EXPERT_TILES"); !(v && v[0] == '0') && !expert_tiles_) {
+            cudaDeviceProp p{};
+            if (strata::amd_community::tuning_on() && cudaGetDeviceProperties(&p, device_) == cudaSuccess &&
+                strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1010"))
+                expert_tiles_ = true;
+        }
+#endif
         if (expert_tiles_) {
             d_slot_at_ = (int64_t*) dmalloc((size_t) n_expert_ * sizeof(int64_t), "scratch");
             h_slot_at_ = (int64_t*) hmalloc((size_t) n_expert_ * sizeof(int64_t), "pinned memory");
