@@ -31,6 +31,10 @@
 #include "strata/core/conversation_memory.hpp"
 #include "strata/gpu/metal.hpp"
 #endif
+#if defined(STRATA_USE_HIP)
+#include "strata/core/amd_community.hpp"   // (read only: tuning_on())
+#include "strata/kernels/gfx_arch.hpp"
+#endif
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/platform/memory.hpp"
@@ -5130,6 +5134,17 @@ void Engine::alloc() {
 #endif
         tab_ = (int32_t*) dmalloc(tab, "scratch");
         h_tab_ = (int32_t*) hmalloc(tab, "pinned memory");
+#if defined(STRATA_USE_HIP)
+        // gfx1010 (RX 5700 / 5700 XT), while STRATA_AMD_COMMUNITY_TUNING is on: a prompt's experts copied into the pinned
+        // staging buffers by streaming stores (STRATA_POLY_STREAM_STAGE=1).  RX 5700 XT (Ryzen 5 3600X), Qwen4-35B-A3B,
+        // 6,000 tokens: 491 -> 503 tokens/s.  The same bytes.  Any STRATA_POLY_STREAM_STAGE value set wins (=0: ordinary).
+        if (!std::getenv("STRATA_POLY_STREAM_STAGE") && !stream_stage_ && stage_copy_streaming_available()) {
+            cudaDeviceProp p{};
+            if (strata::amd_community::tuning_on() && cudaGetDeviceProperties(&p, device_) == cudaSuccess &&
+                strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1010"))
+                stream_stage_ = true;
+        }
+#endif
         if (expert_tiles_) {
             d_slot_at_ = (int64_t*) dmalloc((size_t) n_expert_ * sizeof(int64_t), "scratch");
             h_slot_at_ = (int64_t*) hmalloc((size_t) n_expert_ * sizeof(int64_t), "pinned memory");
