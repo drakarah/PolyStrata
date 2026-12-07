@@ -97,7 +97,10 @@ struct Options {
     bool stage_next = false;      ///< with stage_ring, in a read of one or two calls: the staging buffer is two layers
                                   ///< wide while the read lasts, and a layer's experts go to one half while the next
                                   ///< layer's are copied into the other, so the bus does not wait for the host to
-                                  ///< reach the next layer (STRATA_POLY_STAGE_NEXT=1, --stage-next 1; off: as before)
+                                  ///< reach the next layer (STRATA_POLY_STAGE_NEXT=1, --stage-next 1; off: as before).
+                                  ///< Without stage_ring: a read's layer copies the next layer's experts that go
+                                  ///< ahead behind its last call, from two pinned buffers a thread fills meanwhile
+                                  ///< where the experts have no pinned copy (Engine::next_copy())
     int stage_ahead = 1024;       ///< from this many tokens, a call routes to most of a layer's experts, and the
                                   ///< ones that are not cached start their copy before the layer has routed; in a
                                   ///< read of several calls and this many tokens every call does; 0: never.  Under
@@ -1508,6 +1511,20 @@ protected:
     size_t stage_wide1_ = 0;                      ///< stage_ring: a read's width for one layer (STRATA_POLY_STAGE_NEXT's fallback)
     bool stage_two_ = false;                      ///< stage_ring: the read widened the buffer to two layers (widen_stage())
     bool ring_next_read_ = false;                 ///< stage_ring: a read whose layers may copy the next one's experts
+    // --stage-next without the ring (next_copy()): a layer's last call of a read copies the next layer's experts that go
+    // ahead (plan_ahead()) into the staging buffer on the upload stream, and the next layer's first call finds them there.
+    // Without a pinned copy of the experts (HIP, Windows) a thread gathers them meanwhile into a pinned buffer of two.
+    bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
+    uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out
+    size_t next_pin_bytes_ = 0;
+    void* next_ev_[2] = {nullptr, nullptr};       ///< the card's copy out of a buffer is done
+    int next_il_[2] = {-1, -1};                   ///< the layer a buffer is gathered for, or -1
+    std::vector<int32_t> next_ex_[2];             ///< its experts, in plan_ahead()'s order
+    std::thread next_th_[2];                      ///< the gathers
+    int next_up_il_ = -1;                         ///< the layer whose experts the upload stream copies into the buffer
+    void next_gather(int b, int il);
+    void next_join(int b) { if (next_th_[b].joinable()) next_th_[b].join(); }
+    void next_copy(int il, int j);
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
     int staged_il_ = -1;                          ///< the layer whose experts the buffer holds for its next call, or -1
     std::vector<int32_t> staged_;                 ///< those experts, in the buffer's order: one round of the layer's
