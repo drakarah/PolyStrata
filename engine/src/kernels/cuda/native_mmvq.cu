@@ -4181,6 +4181,23 @@ __global__ void q6k_rdna1_kernel(const char* __restrict__ wb, const char* __rest
 }
 
 // 0: the generic kernels; per device, from gcnArchName and STRATA_Q6K_RDNA1
+// gfx1010 while STRATA_AMD_COMMUNITY_TUNING is on: the RDNA1 Q6_K product before B6 and TSUM (q6k_rdna1_n())
+static bool q6k_rdna1_first() {
+#if defined(__HIPCC__)
+    static const bool on = [] {
+        int dev = 0;
+        cudaDeviceProp p;
+        const bool g = strata::amd_community::tuning_on() && cudaGetDevice(&dev) == cudaSuccess &&
+                       cudaGetDeviceProperties(&p, dev) == cudaSuccess && gfx_arch_is(p.gcnArchName, "gfx1010");
+        (void) cudaGetLastError();
+        return g;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
 bool q6k_rdna1_on() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_Q6K_RDNA1");
@@ -4226,7 +4243,10 @@ void q6k_rdna1_n(const void* w, const void* x, float* y, int n_in, int n_out, cu
 
 // true when it ran
 bool q6k_rdna1(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if ((ncols > 1 && !g_multi_exact) || g_b6_rows > 0 || s26_tsum_on() || !q6k_rdna1_on()) return false;
+    // it gives way to B6 and TSUM (the same bits either way), but on gfx1010, where it is the fastest of the three (RX
+    // 5700 XT, the output head at 3 columns: -37% with it kept, -15% with B6 and TSUM taking it)
+    if ((ncols > 1 && !g_multi_exact) || !q6k_rdna1_on()) return false;
+    if ((g_b6_rows > 0 || s26_tsum_on()) && !q6k_rdna1_first()) return false;
     // buffer offsets are 32-bit and the record count an int
     if (std::size_t(n_out) * std::size_t(n_in / 256) * sizeof(Q6KBlock) > std::size_t(INT32_MAX)) return false;
     const auto s = static_cast<cudaStream_t>(stream);

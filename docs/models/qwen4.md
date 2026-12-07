@@ -234,6 +234,10 @@ All numbers below were measured directly on `strata-poly` with greedy decoding u
   (Windows 11, ROCm 7.2) the 248,320-row head took 1,228 / 1,287 / 1,428 / 1,728 us at 1 / 2 / 3 / 4 columns, against
   1,368 / 1,762 / 2,258 / 2,797 with the generic kernels, the same output bits. `STRATA_Q6K_RDNA1=0` or
   `STRATA_AMD_COMMUNITY_TUNING=0` keeps the generic kernels.
+- Decode: the multi-column MMVQ takes B6 at 4 rows and TSUM (`STRATA_B6_MMVQ_ROWS=4`, `STRATA_TSUM=1`), both the
+  default layout's bits, with the RDNA1 Q6_K product kept for the Q6_K products. At 2 / 3 / 4 columns the Q5_K
+  `attn_qkv_gate` took 74.0 / 99.5 / 130.0 us (87.8 / 113.0 / 138.5 before) and the Q8_0 shared expert's gate / up 4.1 /
+  4.5 / 5.0 us (4.8 / 5.5 / 6.4). A value set for either variable wins.
 
 ## Prompt reads on a card that holds few of the experts
 

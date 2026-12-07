@@ -31,6 +31,10 @@
 #include "strata/core/conversation_memory.hpp"
 #include "strata/gpu/metal.hpp"
 #endif
+#if defined(STRATA_USE_HIP)
+#include "strata/core/amd_community.hpp"   // (read only: tuning_on())
+#include "strata/kernels/gfx_arch.hpp"
+#endif
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/platform/memory.hpp"
@@ -5130,6 +5134,27 @@ void Engine::alloc() {
 #endif
         tab_ = (int32_t*) dmalloc(tab, "scratch");
         h_tab_ = (int32_t*) hmalloc(tab, "pinned memory");
+#if defined(STRATA_USE_HIP)
+        // gfx1010 (RX 5700 / 5700 XT), while STRATA_AMD_COMMUNITY_TUNING is on: B6 at 4 rows and TSUM as the multi-column
+        // MMVQ's defaults, both the default layout's bits (the RDNA1 Q6_K product keeps the Q6_K products: native_mmvq.cu).
+        // RX 5700 XT, 2 to 4 columns: Qwen4-35B-A3B's Q5_K attn_qkv_gate 6-16% faster, its Q8_0 shared expert 15-22%.
+        // A value the user sets for either wins.  Before any product reads them (they are read once).
+        {
+            cudaDeviceProp p{};
+            if (strata::amd_community::tuning_on() && cudaGetDeviceProperties(&p, device_) == cudaSuccess &&
+                strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1010")) {
+                const char* b6 = std::getenv("STRATA_B6_MMVQ_ROWS");
+                if (!b6 || !*b6) kernels::native_mmvq_set_b6_rows(4);
+                if (!std::getenv("STRATA_TSUM")) {
+#ifdef _WIN32
+                    _putenv_s("STRATA_TSUM", "1");
+#else
+                    setenv("STRATA_TSUM", "1", 0);
+#endif
+                }
+            }
+        }
+#endif
         if (expert_tiles_) {
             d_slot_at_ = (int64_t*) dmalloc((size_t) n_expert_ * sizeof(int64_t), "scratch");
             h_slot_at_ = (int64_t*) hmalloc((size_t) n_expert_ * sizeof(int64_t), "pinned memory");
