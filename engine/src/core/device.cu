@@ -273,6 +273,12 @@ static hipError_t first_mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     return e;
 }
 
+// --vram-pool: while a pool is claimed its --vram-reserve-mib is the one margin, and mem_get_info() leaves its own
+// 1,024 MiB out (on an RX 5700 XT the two stacked: about 2 GiB of the card stayed unused, and the pool claimed 300
+// experts fewer).  What other programs hold and what the budget withholds are still taken off.
+static std::atomic<bool> g_pool_owns_margin{false};
+void pool_owns_margin(bool owns) { g_pool_owns_margin.store(owns); }
+
 hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     if (free_bytes == nullptr || total_bytes == nullptr) return hipMemGetInfo(free_bytes, total_bytes);
     const hipError_t e = first_mem_get_info(free_bytes, total_bytes);
@@ -284,10 +290,16 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
         const char* v = std::getenv("STRATA_WDDM_OTHERS");
         return v != nullptr && std::atoi(v) == 0;
     }();
-    static const size_t margin = [] {
+    static const bool margin_set = [] {
+        const char* v = std::getenv("STRATA_WDDM_MARGIN_MIB");
+        return v != nullptr && *v;
+    }();
+    static const size_t asked_margin = [] {
         const char* v = std::getenv("STRATA_WDDM_MARGIN_MIB");
         return (size_t) (v != nullptr && *v ? std::max(0, std::atoi(v)) : 1024) << 20;
     }();
+    // a claimed --vram-pool's --vram-reserve-mib is the margin then (pool_owns_margin()); a value set by hand stands
+    const size_t margin = g_pool_owns_margin.load() && !margin_set ? 0 : asked_margin;
     if (e != hipSuccess || (budget_off && others_off)) return e;
     int device = 0;
     if (hipGetDevice(&device) != hipSuccess) {
