@@ -12,6 +12,7 @@
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
 #if !defined(STRATA_GPU_METAL)
 #include "strata/ngram/ple_reader.hpp"
@@ -33,6 +34,7 @@ public:
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return true; }
+    bool card_cache_bias() const override { return true; }
 
 protected:
     using Engine::draft_rows;
@@ -83,6 +85,7 @@ protected:
     void reset_call() override;
     void begin_step(const int32_t* tokens, int n) override;
 #if !defined(STRATA_GPU_METAL)
+    bool pick_guess(Likeliest* out) override;   // the 2-bit draft head (STRATA_QWEN4_DRAFT_HEAD2=1); not on Metal
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead; not on Metal
 #endif
     void on_copy_seq(int from, int to) override;
@@ -99,6 +102,7 @@ protected:
     void prefetch_layer(int il, int n) override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
+    void slots_moved() override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     size_t direct_file_bytes() const override { return ple_direct_ ? ple_table_bytes_ : 0; }
     bool moe_sum_later(int n) const override {
@@ -181,6 +185,8 @@ private:
         uint16_t* v_scales = nullptr;
         block_q4_0* k_q4 = nullptr;
         block_q4_0* v_q4 = nullptr;
+        uint8_t*    k_nvfp4 = nullptr;
+        uint8_t*    v_nvfp4 = nullptr;
 
         // --kv-resident pinned host copies
         uint16_t*   h_keys = nullptr;
@@ -191,6 +197,8 @@ private:
         uint16_t*   h_v_scales = nullptr;
         block_q4_0* h_k_q4 = nullptr;
         block_q4_0* h_v_q4 = nullptr;
+        uint8_t*    h_k_nvfp4 = nullptr;
+        uint8_t*    h_v_nvfp4 = nullptr;
         int next_attn_slot = -1;
         int basin_layer = -1;
     };
@@ -224,9 +232,13 @@ private:
         uint16_t*   v_scales = nullptr;
         block_q4_0* k_q4 = nullptr;
         block_q4_0* v_q4 = nullptr;
+        uint8_t*    k_nvfp4 = nullptr;
+        uint8_t*    v_nvfp4 = nullptr;
     };
 
     bool basinkv_on() const { return opt_.basinkv; }
+    bool nvfp4_kv() const { return opt_.kv_format == KvFmt::kNvfp4; }
+    size_t nvfp4_row_bytes() const { return kv_nvfp4_bytes_per_row(n_kv_, head_dim_); }
     int kv_ring() const { return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context ? opt_.kv_resident : 0; }
     int kv_stage_rows() const {
         const int r = kv_ring();
@@ -297,6 +309,7 @@ private:
     const int32_t* turns(int64_t pos, int n, int64_t* first);
     const int32_t* block_turns(int64_t pos, int n, int idx_block);
     void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal = false);
+    void validate_draft_head_options();
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
@@ -364,6 +377,17 @@ private:
     int64_t ple_pr_pos0_ = 0, ple_pr_next_ = 0;   ///< the read's first position, and the next one to ask for
 #endif
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
+    void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
+    void* head2_scratch_ = nullptr;
+    int head2_rows_ = 0;
+    std::string draft_vocab_file_;   ///< opt-in curated draft vocabulary path (--draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE)
+    std::vector<int32_t> draft_vocab_ids_;   ///< validated int32 token IDs from draft_vocab_file_ (empty = off)
+    bool draft_head_q4_ = false;     ///< opt-in 4-bit (Q4_0) draft LM head (--draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1)
+    int32_t* mtp_dvocab_ = nullptr;  ///< device token-id remap table for curated MTP draft vocab
+    void* mtp_head_q4_ = nullptr;    ///< planar Q4_0 copy of MTP draft head
+    void* mtp_head_q4_act_ = nullptr;///< planar Q8_0 activation scratch for MTP Q4_0 draft head
+    void* mtp_head_sub_ = nullptr;   ///< gathered subset rows of output_ for curated MTP draft vocab (non-Q4)
+    int mtp_head_rows_ = 0;          ///< active row count of mtp_head_q4_ / mtp_head_sub_
     std::vector<std::array<int32_t, kPleRing>> ple_ring_;
     std::vector<int64_t> ple_idx_;
     float* h_ple_emb_ = nullptr;   ///< pinned [rows_, ple_dim_]
@@ -397,6 +421,7 @@ private:
     float *idx_qraw_ = nullptr, *idx_q_ = nullptr, *idx_kraw_ = nullptr;
     int32_t *qsa_sel_ids_ = nullptr, *qsa_sel_count_ = nullptr;
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
+    float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
     size_t score_floats_ = 0, work_halves_ = 0;
     bool fattn_ = false, fdec_ = false;
     int64_t fdec_from_ = 0;
