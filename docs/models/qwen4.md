@@ -243,6 +243,10 @@ a 6,000-token prompt.
   Turing), where they took a launch a run of adjacent cache slots, 10 to 50 a layer: 490 -> 499 tokens/s with the int8
   kernel. `STRATA_POLY_EXPERT_TILES=0` or `STRATA_AMD_COMMUNITY_TUNING=0` keeps the runs.
 
+- A prompt's experts are copied into the pinned staging buffers by streaming stores (`STRATA_POLY_STREAM_STAGE=1`):
+  491 -> 503 tokens/s with the int8 kernel (the copy is the CPU's, so another CPU may differ).
+  `STRATA_POLY_STREAM_STAGE=0` or `STRATA_AMD_COMMUNITY_TUNING=0` keeps ordinary stores.
+
 ## Prompt reads on a card that holds few of the experts
 
 On an 8 GB card a prompt of 2,048 tokens copies almost every routed expert the card does not hold to the card once a
