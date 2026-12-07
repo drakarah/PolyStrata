@@ -29,6 +29,9 @@
 #include "strata/poly/vmm_rollback.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/core/conversation_memory.hpp"
+#if defined(STRATA_USE_HIP)
+#include "strata/core/amd_community.hpp"
+#endif
 #include "strata/gpu/metal.hpp"
 #endif
 #include "strata/kernels/native_mmvq.hpp"
@@ -5020,6 +5023,15 @@ void Engine::alloc() {
 #endif
         tab_ = (int32_t*) dmalloc(tab, "scratch");
         h_tab_ = (int32_t*) hmalloc(tab, "pinned memory");
+#if defined(STRATA_USE_HIP)
+        // gfx1010 under STRATA_AMD_COMMUNITY_TUNING (amd_community.hpp, change 8): the cached experts in a launch a class
+        // of rows.  RX 5700 XT, Qwen4-35B-A3B, 6,000 tokens: 490 -> 499 tokens/s.  STRATA_POLY_EXPERT_TILES=0 keeps the runs.
+        if (const char* v = std::getenv("STRATA_POLY_EXPERT_TILES"); !(v && v[0] == '0') && !expert_tiles_) {
+            cudaDeviceProp p{};
+            if (cudaGetDeviceProperties(&p, device_) == cudaSuccess && strata::amd_community::expert_tiles_gfx1010(p.gcnArchName))
+                expert_tiles_ = true;
+        }
+#endif
         if (expert_tiles_) {
             d_slot_at_ = (int64_t*) dmalloc((size_t) n_expert_ * sizeof(int64_t), "scratch");
             h_slot_at_ = (int64_t*) hmalloc((size_t) n_expert_ * sizeof(int64_t), "pinned memory");

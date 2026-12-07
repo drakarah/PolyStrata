@@ -118,6 +118,14 @@ int main() {
     CHECK(!ac::i8mma_gfx1010("gfx1010"));
     unset(kSwitch);
 
+    // the cached experts in a launch a class: gfx1010 only, and only with the switch on
+    unset(kSwitch);
+    CHECK(ac::expert_tiles_gfx1010("gfx1010") && !ac::expert_tiles_gfx1010("gfx1012") && !ac::expert_tiles_gfx1010("gfx1030") &&
+          !ac::expert_tiles_gfx1010("gfx1201") && !ac::expert_tiles_gfx1010(nullptr));
+    put(kSwitch, "0");
+    CHECK(!ac::expert_tiles_gfx1010("gfx1010"));
+    unset(kSwitch);
+
     // the log line: only gfx1010 / gfx103x, and it says what the switch does
     unset(kSwitch);
     CHECK(ac::startup_line("gfx1201").empty());
