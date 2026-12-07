@@ -239,3 +239,13 @@ three runs each, the same tokens in every run): 1,040 tokens/s with `--stage-rin
 `--stage-ring 1 --stage-next 1`, where the row tables of a prompt call go to the card by a kernel
 (`STRATA_QWEN4_KERNEL_TABLES`, on by default); without that, the tables' own copy waits behind the next layer's
 experts and `--stage-next` stays off. A 6,000-token prompt (six calls) reads as with the ring alone.
+
+Without the ring, `--stage-next 1` copies a read's next layer's experts (the ones that go ahead of the routing) into
+the staging buffer on the upload stream behind each layer's last call, so the next layer's first call finds them and
+the copy runs while that layer's attention or recurrent part is computed. Where the experts have no pinned copy (HIP,
+and Windows without `STRATA_POLY_MIRROR=1`), a thread gathers them into one of two pinned buffers the size of the
+staging buffer while the layer before is multiplied; without it the engine's thread made that copy itself, about 45 ms
+a layer on an RX 5700 XT, with the card idle. On that card (Windows 11, ROCm 7.2, Ryzen 5 3600X, 32 GB; UD-IQ4_XS,
+`--kv q8_0 --vram-pool --vram-reserve-mib 384 --ram-experts-mib -1`, 262K context, a 6,000-token prompt, three
+interleaved runs each) the prompt read at 493.3 to 493.8 tokens/s without it and 551.8 to 552.6 with it, the same
+tokens out. On an RTX 4060 (Linux, a pinned copy of the experts) the same prompt read as fast either way.

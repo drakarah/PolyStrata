@@ -945,6 +945,8 @@ struct Engine::Swap {
 Engine::Engine() = default;
 
 Engine::~Engine() {
+    next_join(0);   // (next_gather())
+    next_join(1);
     next_.reset();
     OnCard here(device_, split_);
     map_quit_.store(true);
@@ -8872,6 +8874,83 @@ void Engine::mirror_keep(int il, int e, const uint8_t* vram) {
 // L.ahead before it knows the routing, on a stream of its own, so the upload runs under the layer's attention.
 // A call that copies only the experts it routes to leaves a share of them to the CPU, which computes them while
 // the others are copied: the share that had the two take about as long (Options::cpu_share).
+// --stage-next without the ring: buffer b gets layer il's experts that go ahead (next_ex_[b]), from the mapped file
+// or the RAM pool, laid out as stage() lays them out in the staging buffer, on threads of their own while the layer
+// before is multiplied.  On an RX 5700 XT (HIP, Windows, no pinned copy of the experts) stage() took the engine's
+// thread about 45 ms a layer for Qwen4-35B-A3B's 200 experts, and the card waited for it.
+void Engine::next_gather(int b, int il) {
+    next_join(b);
+    next_il_[b] = il;
+    next_th_[b] = std::thread([this, b, il] {
+        lower_background_thread_priority();
+        cudaSetDevice(device_);   // a thread starts on card 0
+        cudaEventSynchronize((cudaEvent_t) next_ev_[b]);   // the card has read what the buffer held before
+        const Layer& L = layers_[(size_t) il];
+        const std::vector<int32_t>& ex = next_ex_[b];
+        const int m = (int) ex.size();
+        const size_t step = L.gu_step, down_at = pad((size_t) m * step);
+        uint8_t* const h = next_pin_[b];
+        const auto put = [&](void* dst, const void* src, size_t bytes) {
+            if (stream_stage_) stage_copy_streaming(dst, src, bytes);
+            else std::memcpy(dst, src, bytes);
+        };
+        const auto one = [&](int j) {   // (as stage()'s copy)
+            const size_t e = (size_t) ex[(size_t) j];
+            const uint8_t* in = pool_has(il, (int) e);
+            const bool mapped = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) ||
+                                (!kept_.empty() && kept_[(size_t) il * n_expert_ + e]);
+            const auto get = [&](uint8_t* dst, const uint8_t* src, size_t bytes, size_t at) {
+                if (in) put(dst, in + at, bytes);
+                else if (mapped || !read_file(dst, src, bytes)) put(dst, src, bytes);
+            };
+            get(h + (size_t) j * step, L.exp_gate + e * L.gu_stride, L.gu_bytes, 0);
+            get(h + (size_t) j * step + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes, L.gu_bytes);
+            get(h + down_at + (size_t) j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes, L.gu2());
+        };
+        constexpr int kThreads = 3;   // (the engine's workers route and run the CPU's share meanwhile)
+        std::thread t[kThreads];
+        for (int k = 0; k < kThreads; ++k)
+            t[k] = std::thread([&, k] { for (int j = k; j < m; j += kThreads) one(j); });
+        for (std::thread& x : t) x.join();
+    });
+}
+
+// --stage-next without the ring, at layer il's last call of a read: layer j's experts that go ahead into the staging
+// buffer on the upload stream once il's call is done with it, so that j's first call finds them (staged_, mine) and
+// the copy runs while j's attention or recurrent part is computed.  With a pinned copy of the experts stage() is the
+// card's own copy; without one they come from the buffer next_gather() filled.
+void Engine::next_copy(int il, int j) {
+    (void) il;
+    Layer& LJ = layers_[(size_t) j];
+    const int b = j & 1;
+    std::vector<int32_t> ex;
+    if (mirror_of_.empty()) {
+        if (next_il_[b] != j) return;   // (not gathered: j's call copies them as before)
+        next_join(b);
+        ex = next_ex_[b];
+        const int m = (int) ex.size();
+        const size_t down_at = pad((size_t) m * LJ.gu_step);
+        ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
+        staged_il_ = -1;
+        ck(cudaMemcpyAsync(stage_, next_pin_[b], (size_t) m * LJ.gu_step, cudaMemcpyHostToDevice, cs(up_)), "expert staging");
+        ck(cudaMemcpyAsync(stage_ + down_at, next_pin_[b] + down_at, (size_t) m * LJ.d_bytes, cudaMemcpyHostToDevice,
+                           cs(up_)),
+           "expert staging");
+        ck(cudaMemsetAsync(stage_ + down_at + (size_t) m * LJ.d_bytes, 0, kTail, cs(up_)), "expert staging");
+        ck(cudaEventRecord((cudaEvent_t) next_ev_[b], cs(up_)), "expert staging");
+        next_il_[b] = -1;   // (a read after this one gathers them again)
+    } else {
+        plan_ahead(LJ, j);
+        ex.assign(LJ.ahead.begin(), LJ.ahead.end());
+        ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
+        stage(LJ, ex.data(), (int) ex.size(), up_);
+    }
+    ck(cudaEventRecord((cudaEvent_t) ev_ahead_, cs(up_)), "expert staging");
+    staged_ = std::move(ex);
+    staged_il_ = j;
+    next_up_il_ = j;
+}
+
 void Engine::moe_rows(Layer& L, int il, int n) {
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
@@ -8959,6 +9038,41 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const bool mine = !ring && ahead && staged_il_ == il &&
                       (staged_ == L.ahead || (freeze_experts_ ? true : 2 * route_ms_ < ahead_ms_));
     const bool early = n_ahead > 0 && !mine;
+    if (mine && next_up_il_ == il)   // the layer before copied them on the upload stream (next_copy())
+        ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "expert staging");
+    if (next_up_il_ == il) next_up_il_ = -1;
+    // --stage-next without the ring: the next MoE layer of the read, whose experts that go ahead this layer's last call
+    // copies (next_copy()); without a pinned copy of them, gathered meanwhile (next_gather())
+    int next_j = -1;
+    if (opt_.stage_next && !ring && ahead && next_read_) {
+        int j = il + 1;
+        while (j < hi_ && !layers_[(size_t) j].moe) ++j;
+        if (j < hi_) next_j = j;
+        const int b = j & 1;
+        if (next_j >= 0 && mirror_of_.empty() && next_il_[b] != j) {
+            next_join(b);
+            const size_t need = stage_bytes_ + 256 + kTail;
+            if (next_pin_bytes_ < need) {   // (the buffers wait for nothing: the other one's gather is joined below)
+                next_join(b ^ 1);
+                for (int k = 0; k < 2; ++k) {
+                    if (next_ev_[k]) ck(cudaEventSynchronize((cudaEvent_t) next_ev_[k]), "expert staging");
+                    hfree(next_pin_[k]);
+                    next_pin_[k] = (uint8_t*) hmalloc(need, "pinned memory");
+                    next_il_[k] = -1;
+                    if (!next_ev_[k]) {
+                        cudaEvent_t ev = nullptr;
+                        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+                        next_ev_[k] = ev;
+                    }
+                }
+                next_pin_bytes_ = need;
+            }
+            Layer& LJ = layers_[(size_t) j];
+            plan_ahead(LJ, j);
+            next_ex_[b].assign(LJ.ahead.begin(), LJ.ahead.end());
+            next_gather(b, j);
+        }
+    }
     int n_early = 0;   // the ring's rounds copied already
     if (early && ring) {
         for (int c = 0; c * ring_n < n_ahead; ++c, ++n_early)
@@ -9512,6 +9626,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);
         staged_il_ = il;
     }
+    if (next_j >= 0 && ring_last_call_) next_copy(il, next_j);
 }
 
 // The rows a recorded attention launch is sized for, for n tokens from pos(): the power of two from 1024 that
@@ -11363,10 +11478,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // STRATA_POLY_STAGE_NEXT: not where the packs' rows come from pinned memory (host): those copies would wait behind
     // the next layer's experts on the card's one copy engine for uploads (6,000 tokens read 35% slower)
     ring_next_read_ = !host && stage_two_;
+    // --stage-next without the ring: every read, also where the packs' rows come from pinned memory (the ring's copies
+    // waited behind its next layer's experts there)
+    next_read_ = true;
     struct NextOff {
         Engine& e;
         ~NextOff() {
             e.ring_next_read_ = false;
+            e.next_read_ = false;
             e.ring_last_call_ = false;
             try {
                 e.drop_ring_next();
