@@ -126,6 +126,14 @@ int main() {
     CHECK(!ac::expert_tiles_gfx1010("gfx1010"));
     unset(kSwitch);
 
+    // the experts' staging copies by streaming stores: gfx1010 only, and only with the switch on
+    unset(kSwitch);
+    CHECK(ac::stream_stage_gfx1010("gfx1010") && !ac::stream_stage_gfx1010("gfx1012") && !ac::stream_stage_gfx1010("gfx1030") &&
+          !ac::stream_stage_gfx1010(nullptr));
+    put(kSwitch, "0");
+    CHECK(!ac::stream_stage_gfx1010("gfx1010"));
+    unset(kSwitch);
+
     // the log line: only gfx1010 / gfx103x, and it says what the switch does
     unset(kSwitch);
     CHECK(ac::startup_line("gfx1201").empty());

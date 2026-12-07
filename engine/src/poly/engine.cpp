@@ -5031,6 +5031,14 @@ void Engine::alloc() {
             if (cudaGetDeviceProperties(&p, device_) == cudaSuccess && strata::amd_community::expert_tiles_gfx1010(p.gcnArchName))
                 expert_tiles_ = true;
         }
+        // gfx1010 under STRATA_AMD_COMMUNITY_TUNING (change 9): the experts' copies into the pinned staging buffers by
+        // streaming stores (STRATA_POLY_STREAM_STAGE=1).  RX 5700 XT (Ryzen 5 3600X), Qwen4-35B-A3B, 6,000 tokens: 491 ->
+        // 503 tokens/s.  STRATA_POLY_STREAM_STAGE=0 keeps ordinary stores.
+        if (const char* v = std::getenv("STRATA_POLY_STREAM_STAGE"); !v && !stream_stage_ && stage_copy_streaming_available()) {
+            cudaDeviceProp p{};
+            if (cudaGetDeviceProperties(&p, device_) == cudaSuccess && strata::amd_community::stream_stage_gfx1010(p.gcnArchName))
+                stream_stage_ = true;
+        }
 #endif
         if (expert_tiles_) {
             d_slot_at_ = (int64_t*) dmalloc((size_t) n_expert_ * sizeof(int64_t), "scratch");
