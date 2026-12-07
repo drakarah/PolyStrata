@@ -239,6 +239,10 @@ a 6,000-token prompt.
   are int8 a 32 values, as on every other card with the kernel. `STRATA_PF_I8MMA=0` or
   `STRATA_AMD_COMMUNITY_TUNING=0` keeps the halves.
 
+- A prompt batch's cached experts go in one int8 launch a class of rows (`STRATA_POLY_EXPERT_TILES`, as Inkling 2 on
+  Turing), where they took a launch a run of adjacent cache slots, 10 to 50 a layer: 490 -> 499 tokens/s with the int8
+  kernel. `STRATA_POLY_EXPERT_TILES=0` or `STRATA_AMD_COMMUNITY_TUNING=0` keeps the runs.
+
 ## Prompt reads on a card that holds few of the experts
 
 On an 8 GB card a prompt of 2,048 tokens copies almost every routed expert the card does not hold to the card once a
