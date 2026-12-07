@@ -93,6 +93,15 @@ int main() {
     CHECK(!ac::select_simt2_default("gfx1030"));
     unset(kSwitch);
 
+    // the RDNA1 Q6_K product: a default on gfx1010 only, and only with the switch on
+    unset(kSwitch);
+    CHECK(ac::q6k_rdna1_gfx1010("gfx1010") && ac::q6k_rdna1_gfx1010("gfx1010:xnack-"));
+    CHECK(!ac::q6k_rdna1_gfx1010("gfx1012") && !ac::q6k_rdna1_gfx1010("gfx1030") && !ac::q6k_rdna1_gfx1010("gfx1201") &&
+          !ac::q6k_rdna1_gfx1010("") && !ac::q6k_rdna1_gfx1010(nullptr));
+    put(kSwitch, "0");
+    CHECK(!ac::q6k_rdna1_gfx1010("gfx1010"));
+    unset(kSwitch);
+
     // the log line: only gfx1010 / gfx103x, and it says what the switch does
     unset(kSwitch);
     CHECK(ac::startup_line("gfx1201").empty());

@@ -41100,7 +41100,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "kernels/cuda",
-   "note": "[reviewed] HIP: the Q6_K product written for RDNA1 (v_dot4_i32_i8, a block's rows read once), taken by itself on gfx1011 and gfx1012; =0 keeps the generic kernels, =1 takes it on any gfx10 card, unmeasured there (engine/src/kernels/cuda/native_mmvq.cu:3906, docs/RADEON_PRO_5500M.md:64)",
+   "note": "[reviewed] HIP: the Q6_K product written for RDNA1 (v_dot4_i32_i8, a block's rows read once), taken by itself on gfx1011 and gfx1012, and on gfx1010 under STRATA_AMD_COMMUNITY_TUNING (amd_community.hpp); =0 keeps the generic kernels, =1 takes it on any gfx10 card (engine/src/kernels/cuda/native_mmvq.cu:3906, docs/RADEON_PRO_5500M.md:64)",
    "retire_after": "",
    "retired_in": ""
   },
