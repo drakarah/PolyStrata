@@ -1449,6 +1449,13 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
 }
 
 bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
+    // A claimed pool's rows are taken from what it holds (below), on HIP: measured on an RX 5700 XT under Windows.  On
+    // CUDA, Windows NVIDIA included, the claimed pool answers the pressure check as before.
+#if defined(STRATA_USE_HIP)
+    const bool held = pool_claimed_;
+#else
+    constexpr bool held = false;
+#endif
     if (more == 0) return true;
     const VramBudgetConfig cfg = vram_budget_config();
     VramBudgetSnapshot snap = query_vram_snapshot(more, /*force=*/true);
@@ -1456,7 +1463,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
 
     if (pool_on_) {
         if (allow_reclaim) {
-            if (!pool_claimed_ && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
+            if (!held && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
                 const size_t rel_target = std::min(vpool_bytes() - more, (size_t) dec.shrink_target_bytes);
                 if (rel_target > 0) {
                     vpool_release(rel_target);
@@ -1484,8 +1491,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             // VRAM that other programs take is mind_vram()'s to give back, as it is without a growth.  Answering that
             // here as well took 1,068 MiB of experts for 44 MiB of rows on that card, and then refused the rows when
             // the free figure did not rise after the release.
-            const size_t need_shrink =
-                pool_claimed_ ? need_pool : std::max(need_pool, (size_t) dec.shrink_target_bytes);
+            const size_t need_shrink = held ? need_pool : std::max(need_pool, (size_t) dec.shrink_target_bytes);
             if (exp_ && need_shrink > 0 && arena_.mapped > 0) {
                 shrink_cache(need_shrink);
                 snap = query_vram_snapshot(more, /*force=*/true);
@@ -1509,7 +1515,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                 snap = query_vram_snapshot(more, /*force=*/true);
                 dec = evaluate_vram_budget(cfg, snap);
             }
-            if (!pool_claimed_ && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
+            if (!held && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
                 const size_t rel_target = std::min(vpool_bytes() - more, (size_t) dec.shrink_target_bytes);
                 if (rel_target > 0) {
                     vpool_release(rel_target);
@@ -1525,7 +1531,11 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                 dec = evaluate_vram_budget(cfg, snap);
             }
         }
-        if (pool_claimed_) return vpool_bytes() >= more;   // held already: mapping it needs no free VRAM
+#if defined(STRATA_USE_HIP)
+        if (held) return vpool_bytes() >= more;   // held already: mapping it needs no free VRAM
+#else
+        if (pool_claimed_ && vpool_bytes() < more) return false;
+#endif
         if (!dec.can_cover_need) {
             const uint64_t hard_floor = std::min<uint64_t>(dec.effective_margin_bytes, uint64_t(256) << 20);
             if (snap.dxgi_valid &&
