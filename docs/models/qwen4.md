@@ -254,6 +254,14 @@ a 6,000-token prompt.
   491 -> 503 tokens/s with the int8 kernel (the copy is the CPU's, so another CPU may differ).
   `STRATA_POLY_STREAM_STAGE=0` or `STRATA_AMD_COMMUNITY_TUNING=0` keeps ordinary stores.
 
+## GDN prompt scan on AMD
+
+On HIP a prompt's GDN state scan runs token by token (the chunked `STRATA_GDN_MMA` path is CUDA's). Each wave walks two
+columns of a head's state, 8 to a block, where it walked one, 32 to a block: the two walks interleave and share the
+token's query and key reads, and each column's arithmetic is the same, so the result is the same bits. On an RX 5700 XT
+(Windows 11, ROCm 7.2, UD-IQ4_XS, a 6,000-token prompt) the scans of the 30 GDN layers took 386 to 405 ms, against 769.
+`STRATA_GDN_PAIR=0` keeps the one-column kernel.
+
 ## Prompt reads on a card that holds few of the experts
 
 On an 8 GB card a prompt of 2,048 tokens copies almost every routed expert the card does not hold to the card once a
