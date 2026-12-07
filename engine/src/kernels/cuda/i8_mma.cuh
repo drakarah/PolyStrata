@@ -25,7 +25,8 @@
 constexpr int I8M_NT = 256;
 // gfx1010's dot4 body (v_pk_mad_i16): the products of int8 activation codes (within +-127) and a type's weight codes a
 // 16-bit lane can sum before it goes into an int (32,767): Q4_K (codes 0..15) 16, Q5_K and Q5_1 (GGUF type 7, codes
-// 0..31) 8, any other (within +-128) 2.  poly_mmq_paths_test's saturated codes check each.
+// 0..31) 8, any other (within +-128) 2, its lane started at 32768 (v_sad_u16).  poly_mmq_paths_test's saturated codes
+// check each.
 __host__ __device__ constexpr int i8m_chain(int t) { return t == 12 ? 16 : t == 13 || t == 7 ? 8 : 2; }
 static_assert(16 * 15 * 127 <= 32767 && 8 * 31 * 127 <= 32767 && 2 * 128 * 127 <= 32767, "i8m_chain(): a lane's sum fits");
 constexpr int I8M_LD = 68;   // words of a shared row of codes: 64 + 4, so the 8 rows a warp reads at once lie in 8 banks
@@ -1104,7 +1105,57 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
                         if constexpr (HAS_MIN) acc[i][j] = fmaf(mn[i], sm, acc[i][j]);
                     }
                 }
-                } else   // the types whose lanes would widen every 2 products: dot8() was faster (IQ4_XS: 7.97 against 8.77 ms)
+                } else if constexpr (true) {
+                // The types whose lanes hold 2 products (IQ4_XS, Q8_0, ...): a lane starts at 32768, so with its two
+                // products (each within +-127 x 128) it stays within 0..65535, and v_sad_u16 adds both lanes into the int
+                // at once; the block's 16 x 2 x 32768 come off at the end.  The block's sum is the same integer as
+                // dot8()'s.  (Widened by two sign extensions and an add instead, the products were slower than dot8():
+                // IQ4_XS 8.77 against 7.97 ms; so 7.55.)
+                typedef short i8m_s2 __attribute__((ext_vector_type(2)));
+                const auto split = [](uint32_t v, i8m_s2& ev, i8m_s2& od) {
+                    typedef unsigned short i8m_u2 __attribute__((ext_vector_type(2)));
+                    const i8m_u2 u = __builtin_bit_cast(i8m_u2, v);
+                    ev = __builtin_bit_cast(i8m_s2, (i8m_u2) (u << 8)) >> 8;   // (the left shift unsigned: no signed overflow)
+                    od = __builtin_bit_cast(i8m_s2, u) >> 8;
+                };
+                uint32_t bias = 0x80008000u;
+                asm volatile("" : "+v"(bias));   // (a register: a lane's first product adds it, no separate add)
+                const i8m_s2 b2 = __builtin_bit_cast(i8m_s2, bias);
+                i8m_s2 we[4][8], wo[4][8];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t ww[8] = {wa[i].x, wa[i].y, wa[i].z, wa[i].w, wb[i].x, wb[i].y, wb[i].z, wb[i].w};
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) split(ww[q], we[i][q], wo[i][q]);
+                }
+#pragma unroll
+                for (int j = 0; j < TJ; ++j) {
+                    const int m = ag + 16 * j;
+                    if (m >= ntok) break;
+                    const uint4 xa = *(const uint4*) (s_x + m * I8M_LD + 8 * kb), xb = *(const uint4*) (s_x + m * I8M_LD + 8 * kb + 4);
+                    const float xs = s_xq[kb * XSTR + m];
+                    float sm = 0.0f;
+                    if constexpr (HAS_MIN) sm = s_xq[kb * XSTR + MT + m];
+                    i8m_s2 xe[8], xo[8];
+                    {
+                        const uint32_t xx[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                        for (int q = 0; q < 8; ++q) split(xx[q], xe[q], xo[q]);
+                    }
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        uint32_t c = 0u - 8u * 65536u;   // the 8 widenings' 2 x 32768
+#pragma unroll
+                        for (int q = 0; q < 8; ++q) {
+                            i8m_s2 t = xe[q] * we[i][q] + b2;
+                            t = xo[q] * wo[i][q] + t;
+                            c = __builtin_amdgcn_sad_u16(__builtin_bit_cast(uint32_t, t), 0u, c);
+                        }
+                        acc[i][j] = fmaf((float) (int) c, w[i] * xs, acc[i][j]);
+                        if constexpr (HAS_MIN) acc[i][j] = fmaf(mn[i], sm, acc[i][j]);
+                    }
+                }
+                } else
 #endif
                 {
 #pragma unroll
