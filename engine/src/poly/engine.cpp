@@ -945,6 +945,9 @@ struct Engine::Swap {
 Engine::Engine() = default;
 
 Engine::~Engine() {
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    if (pool_on_) strata::hip_compat::pool_owns_margin(false);   // the pool goes with this engine
+#endif
     next_.reset();
     OnCard here(device_, split_);
     map_quit_.store(true);
@@ -4405,6 +4408,9 @@ void Engine::load(const Options& o) {
     if (opt_.vram_pool && !pool_on_)
         std::fprintf(stderr, "strata-poly: --vram-pool needs VMM and growing attention caches: off\n");
     if (pool_on_) pg_ = up_to(size_t(2) << 20, grain_);
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+    if (pool_on_) strata::hip_compat::pool_owns_margin(true);   // --vram-reserve-mib is the margin (vram_budget_config())
+#endif
 
     // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
     const TensorInfo* te = gg_->find("token_embd.weight");
