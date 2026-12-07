@@ -89,8 +89,12 @@ Qwen4::~Qwen4() {
     if (bell_pending_) bell_unwind();
     if (st_) cudaStreamSynchronize(cs(st_));
 #if !defined(STRATA_GPU_METAL)
+    // the reads' landing places go before the reader, each queue on its own (a throw from one does not skip the other)
     try {
-        ple_drain_ahead();   // the reads' landing places go before the reader
+        ple_drain_ahead();
+    } catch (...) {
+    }
+    try {
         if (ple_reader_) ple_prompt_drain(INT64_MAX);
     } catch (...) {
     }
@@ -333,7 +337,13 @@ void Qwen4::load_geometry() {
                     ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
                     ple_direct_ = true;
                     const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
+#ifdef _WIN32
+                    // Windows: off unless asked (#508: an RX 5700 XT with a QLC NVMe read a 6,000-token prompt no faster
+                    // with it, and its chunks made 15% more SSD reads)
+                    ple_ahead_ = ahead && ahead[0] == '1';
+#else
                     ple_ahead_ = !(ahead && ahead[0] == '0');
+#endif
                     if (ple_ahead_)
                         ple_ahead_raw_.resize((size_t) kPleAhead * (size_t) ple_n_heads_ * ple_row_bytes_);
                 } else {
@@ -1554,11 +1564,26 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         // io thread, and collect blocks only for the ones the disk still owes - the same issue/collect pair the
         // Flash Next engine runs for its own n-gram PLE, over the same table layout
         ple_drain_ahead();   // the rows read ahead are in the row cache now
+        // a prompt's (read_begins()), only while this call is that read's: another sequence, or tokens that are not
+        // the read's (a read given up, then another request), and what it asked for is dropped
+        if (!ple_pr_tok_.empty()) {
+            const int64_t end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
+            bool same = bound_ == ple_pr_seq_ && pos_ >= ple_pr_pos0_ && pos_ + n <= end;
+            for (int t = 0; same && t < n; ++t) {
+                const int32_t want = image_at(pos_ + t) ? ple_img_ : tokens[t];
+                same = ple_pr_tok_[(size_t) (pos_ + t - ple_pr_pos0_)] == want;
+            }
+            if (!same) ple_ahead_reset();
+        }
         if (!ple_pr_.empty() || ple_pr_next_ < ple_pr_pos0_ + (int64_t) ple_pr_tok_.size()) {   // a prompt's (read_begins())
             ple_prompt_drain(pos_ + n);
             const int64_t pr_end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
             if (pos_ >= ple_pr_pos0_ && pos_ < pr_end) ple_prompt_issue(pos_ + n + kPleAheadToks);
-            if (ple_pr_.empty() && ple_pr_next_ >= pr_end) ple_pr_tok_.clear();   // the read's rows are all in
+            if (ple_pr_.empty() && ple_pr_next_ >= pr_end) {   // the read's rows are all in
+                ple_pr_tok_.clear();
+                ple_pr_asked_.clear();
+                ple_pr_seq_ = -1;
+            }
         }
         std::vector<uint32_t> asked((size_t) n * (size_t) ple_n_heads_);
         for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
@@ -1609,7 +1634,9 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
 #if !defined(STRATA_GPU_METAL)   // the --ple-direct reader's read-ahead (the reader is not on Metal)
 void Qwen4::ple_read_ahead(int32_t token, int64_t pos) {
     if (!ple_direct_ || !ple_ahead_ || rows_of_ || ple_ahead_raw_.empty()) return;
-    const int i = (int) (pos - pos_);
+    const int64_t at = pos - pos_;
+    if (at < 0 || at >= kPleAhead) return;   // (the window's first kPleAhead tokens only)
+    const int i = (int) at;
     if (i == 0) {   // a new window: whatever the last round asked for has been taken or is not wanted
         ple_drain_ahead();
         ple_ahead_next_ = 0;
@@ -1654,7 +1681,8 @@ void Qwen4::ple_read_ahead(int32_t token, int64_t pos) {
 
 void Qwen4::read_begins(const int32_t* tokens, int n) {
     if (!ple_direct_ || !ple_ahead_ || !has_ple_ || !runs(ple_layer_) || n < 2) return;
-    ple_prompt_drain(INT64_MAX);
+    ple_ahead_reset();
+    ple_pr_seq_ = bound_;
     ple_pr_tok_.resize((size_t) n);
     for (int t = 0; t < n; ++t) ple_pr_tok_[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
     ple_pr_pos0_ = ple_pr_next_ = pos_;
@@ -1668,7 +1696,8 @@ void Qwen4::ple_prompt_issue(int64_t to) {
     while (ple_pr_next_ < end) {
         const int64_t p0 = ple_pr_next_;
         const int m = (int) std::min<int64_t>(kPleChunk, end - p0);
-        asked.resize((size_t) m * (size_t) ple_n_heads_);
+        asked.clear();
+        asked.reserve((size_t) m * (size_t) ple_n_heads_);
         for (int t = 0; t < m; ++t) {   // prepare_ple()'s hash, the earlier tokens from the read and then the ring
             const int64_t p = p0 + t;
             int64_t ctx[8];
@@ -1683,22 +1712,25 @@ void Qwen4::ple_prompt_issue(int64_t to) {
                 cut = cut || pt < 0 || pt == ple_eos_;
                 ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
             }
-            uint32_t* dst = asked.data() + (size_t) t * (size_t) ple_n_heads_;
             for (int ng = 2; ng <= ple_ngram_; ++ng) {
                 uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
                 for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
                 const int base = (ng - 2) * ple_per_gram_;
                 for (int g = 0; g < ple_per_gram_; ++g) {
                     const int h = base + g;
-                    dst[h] = (uint32_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]);
+                    const uint32_t row = (uint32_t) (mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h]);
+                    // each row once a read: the reader merges the reads of one issue() only, and a chunk's rows reach
+                    // the row cache when it is collected, so rows the chunks before asked for would be read again
+                    if (ple_pr_asked_.insert(row).second) asked.push_back(row);
                 }
             }
         }
+        ple_pr_next_ = p0 + m;
+        if (asked.empty()) continue;   // every row asked for by an earlier chunk
         PleChunk& c = ple_pr_.emplace_back();
         c.p0 = p0;
         c.raw.resize(asked.size() * ple_row_bytes_);
         c.tk = ple_reader_->issue(asked.data(), asked.size(), c.raw.data());
-        ple_pr_next_ = p0 + m;
     }
 }
 
@@ -1713,6 +1745,18 @@ void Qwen4::ple_drain_ahead() {
     std::string err;   // a failed read fails the reader: the window's own read reports it
     for (int k = 0; k < ple_ahead_n_; ++k) (void) ple_reader_->collect(ple_ahead_tk_[k], err);
     ple_ahead_n_ = 0;
+}
+
+void Qwen4::ple_ahead_reset() {
+    if (ple_reader_) {
+        ple_drain_ahead();
+        ple_prompt_drain(INT64_MAX);
+    }
+    ple_ahead_next_ = 0;
+    ple_pr_tok_.clear();
+    ple_pr_asked_.clear();
+    ple_pr_pos0_ = ple_pr_next_ = 0;
+    ple_pr_seq_ = -1;
 }
 #endif
 
@@ -3385,6 +3429,9 @@ void Qwen4::on_keep(int64_t pos0, int n) {
 }
 
 void Qwen4::on_reset() {
+#if !defined(STRATA_GPU_METAL)
+    ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
+#endif
     if (df2_) {
         df2_->reset();
         df2_pending_pos0_ = 0;

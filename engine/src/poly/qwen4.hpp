@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <memory>
 #include <thread>
+#include <deque>
+#include <unordered_set>
 #include <vector>
 
 namespace strata::poly {
@@ -284,6 +286,8 @@ private:
     void ple_prompt_issue(int64_t to);
     /// Waits for the prompt chunks that start before `end` (all of them: INT64_MAX).
     void ple_prompt_drain(int64_t end);
+    /// Waits for every read ahead and forgets the prompt's (on_reset(), or a read that is not the call's).
+    void ple_ahead_reset();
 #endif
     void ple(Block& B, int n);
     void gdn(Block& B, CacheSlot& S, int n);
@@ -353,9 +357,6 @@ private:
     size_t ple_row_bytes_ = 0;
     uint64_t ple_table_rows_ = 0;
     size_t ple_table_bytes_ = 0;   ///< the table's bytes in its file
-#if !defined(STRATA_GPU_METAL)
-    std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
-#endif
     uint8_t* h_ple_raw_ = nullptr;   ///< pinned [rows_, ple_n_heads_ * ple_row_bytes_] of rows the reader collected
 #if !defined(STRATA_GPU_METAL)
     static constexpr int kPleAhead = 8;                          ///< a window's tokens read ahead at most
@@ -372,9 +373,15 @@ private:
     };
     static constexpr int kPleChunk = 1024;        ///< a prompt's tokens a chunk of reads (read_begins())
     static constexpr int kPleAheadToks = 4096;    ///< a prompt's tokens asked for ahead of the call being read
-    std::vector<PleChunk> ple_pr_;                ///< a prompt's chunks asked for and not yet waited for
+    std::deque<PleChunk> ple_pr_;                 ///< a prompt's chunks asked for and not yet waited for (a deque: the
+                                                  ///< reader writes into their `raw` while more are added)
     std::vector<int32_t> ple_pr_tok_;             ///< the read's tokens (images as ple_img_), from ple_pr_pos0_
     int64_t ple_pr_pos0_ = 0, ple_pr_next_ = 0;   ///< the read's first position, and the next one to ask for
+    int ple_pr_seq_ = -1;                         ///< the sequence the read is for (bound_ at read_begins())
+    std::unordered_set<uint32_t> ple_pr_asked_;   ///< the rows the read's chunks asked for (each asked once a read)
+    /// Last of the PLE members, so that it is destroyed first: its I/O thread stops before the landing places above
+    /// (ple_ahead_raw_, ple_pr_) are freed.
+    std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
 #endif
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
