@@ -402,9 +402,10 @@ under the OS's budget for the process). Decode, tokens/s, and prompt read, token
 
 - At 160K the cut gives decode 19% above the default (BasinKV 25% above), and the prompt is read as fast as by default
   (BasinKV: a third of it).
-- Two points are not explained: the prompt read at 6K with this change measured 257 tokens/s once (534 by default, and the
-  other contexts are in line), and decode at 30K measured 35.8 with this change and 36.1 with BasinKV against 40.1 by default.
-  Below the switch-over point this change runs the default path; they were not repeated.
+- Two points are not explained. The prompt read at 6K with this change is slower and varies: 257, 233, 411 and 315 tokens/s
+  in four runs against 467 to 534 by default (a 6K prompt never reaches the cut, so it should run the default path; at 16K and
+  above the read is as fast as by default). And decode at 30K measured 35.8 with this change and 36.1 with BasinKV against
+  40.1 by default; that one was not repeated.
 - Plain `--kv q8_0` cannot read a 252K prompt on this card ("not enough VRAM to grow the attention cache"). The 252K point
   with this change was not measured on HIP.
 - HIP does not give the same tokens from run to run, even for plain `--kv q8_0`, so there is no output-hash check here. The
