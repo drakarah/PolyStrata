@@ -2813,8 +2813,9 @@ int main(int argc, char** argv) {
         o.cpu_share = 0;
     }
     if (!o.kv_grow && o.kv_resident > 0) {
-        std::fprintf(stderr, "strata-poly: --kv-whole takes precedence over --kv-resident (caches fully resident in VRAM)\n");
-        o.kv_resident = o.kv_block_cache = 0;
+        std::fprintf(stderr, "strata-poly: --kv-whole takes precedence over --kv-resident (caches fully resident in VRAM); "
+                             "--kv-block-cache and --kv-stage-above are off\n");
+        o.kv_resident = o.kv_block_cache = o.kv_stage_above = 0;
     }
     if (o.kv_block_cache > 0) {
         if (o.kv_resident < 1024 || o.kv_block_cache < 1024 || o.kv_block_cache % 32 != 0 || o.kv_block_bypass < 128 ||
@@ -2831,8 +2832,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (o.batch > 0 && o.kv_resident > 0) {
-        std::fprintf(stderr, "strata-poly: --batch takes precedence over --kv-resident (caches resident in VRAM)\n");
-        o.kv_resident = o.kv_block_cache = 0;
+        std::fprintf(stderr, "strata-poly: --batch takes precedence over --kv-resident (caches resident in VRAM); "
+                             "--kv-block-cache and --kv-stage-above are off\n");
+        o.kv_resident = o.kv_block_cache = o.kv_stage_above = 0;
     }
     // over --tail-skip, as Strata's engine reads it: =0 turns a model's default off
     if (const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP")) o.tail_skip = std::atoi(v);

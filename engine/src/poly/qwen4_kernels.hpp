@@ -398,9 +398,9 @@ struct Q4HkScratch {
 
 /// Rewrites `rows` rows of selected cell ids (sel_cap ints a row, sel_count[row] used) into rows of the layer's VRAM arrays:
 /// a cell at or after ring_lo is in the ring (cell % ring); any other cell's 4-cell block comes from the cache, a miss being
-/// copied from the mirror first.  `clock` rises with every call (>= 1).  When h_counters (pinned, 4 ints) is given, the
-/// counters are copied there after the launches: [0] misses, [1] bypass slots used.  A call that needs more bypass slots than it has (or
-/// more distinct blocks than `miss_cap`) traps: a wrong K/V row is never attended to.
+/// copied from the mirror first.  The cache's clock and counters are on the card (see q4_hk_totals() for the run's totals).  A call that
+/// needs more bypass slots than it has (or more distinct blocks than `miss_cap`) traps: a wrong K/V row is never attended to; the
+/// caller keeps `rows` within what the cache and its bypass hold (rows * (sel_cap / 4 + 2) <= slots / 2 + bypass).
 void q4_hk_translate(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
                      long long ring_lo, const long long* at, int n_call, int slack, int ring, int slots, int bypass,
                      const Q4HkLayer& L, const Q4HkScratch& S, int crow, int srow, void* stream);

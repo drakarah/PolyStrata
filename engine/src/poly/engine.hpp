@@ -581,7 +581,7 @@ public:
     bool kv_staged() const { return kv_staged_; }
     bool kv_demoted() const { return kv_demoted_; }
     void demote_kv(bool force = false);   // force: whatever the prompt's length (the cache does not fit any more)
-    void promote_kv();
+    bool promote_kv();   // false: the card cannot map the whole cache, the cut layout stays
     void save_profile() const;
     /// Runtime host RAM floor enforcement: updates minimum free host RAM target (recursively across split cards)
     /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).
@@ -1839,6 +1839,7 @@ protected:
 
     int64_t pos_ = 0;
     bool kv_staged_ = false, kv_demoted_ = false;   ///< --kv-stage-above
+    bool kv_promoting_ = false;                     ///< promote_kv() is mapping the cache whole: cover() must not cut it again
     int kv_stage_resident_ = 0, kv_stage_cache_ = 0;   ///< what --kv-resident and --kv-block-cache asked, kept while the cache is whole
     const int32_t* tok_ = nullptr;       ///< the tokens of the call under way, a row each as h_rl_ has them (route())
     std::vector<Image> images_;          ///< the sequence's pictures, by row

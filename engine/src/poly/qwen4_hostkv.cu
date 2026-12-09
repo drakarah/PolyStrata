@@ -13,7 +13,7 @@
 // The attend kernels run unchanged on the translated ids (same cells, same order, same bytes: the same output bits).
 //
 // Entries are one 64-bit word each, (age << 32) | (block + 1), so a claim is one atomicCAS with no window between the tag and
-// the age.  CUDA and HIP: SYCL and Metal builds get stubs that throw.
+// the age.  CUDA and HIP.  SYCL builds get stubs that throw; Metal builds do not compile this file (the engine does not call it there).
 #include "qwen4_kernels.hpp"
 
 #include <cuda_runtime.h>

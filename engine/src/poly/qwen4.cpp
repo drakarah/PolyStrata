@@ -91,7 +91,12 @@ Qwen4::~Qwen4() {
     stop_ple_warmer();
     if (hk_scratch_.counters != nullptr) {
         unsigned long long missed = 0, bypassed = 0, calls = 0;
-        try { q4_hk_totals(hk_scratch_, &missed, &bypassed, &calls); } catch (...) {}
+#if !defined(STRATA_GPU_METAL)
+        try {
+            if (st_) cudaStreamSynchronize(cs(st_));
+            q4_hk_totals(hk_scratch_, &missed, &bypassed, &calls);
+        } catch (...) {}
+#endif
         if (calls > 0)
             std::fprintf(stderr, "strata-poly: host-KV block cache: %llu calls, %.1f blocks missed a call (of up to %d selected), "
                                  "%.3f through the bypass\n",
@@ -1490,8 +1495,8 @@ void Qwen4::assign_scratch() {
         std::fprintf(stderr, "strata-poly: Qwen4 host-KV block cache: %d blocks + %d bypass a layer, %d rows resident\n",
                      hk_cache(), opt_.kv_block_bypass,
                      kv_staged_ ? kv_stage_resident_ - 4 * (hk_cache() + opt_.kv_block_bypass) : kv_ring());
-        if ((kv_staged_ ? kv_stage_resident_ - 4 * (hk_cache() + opt_.kv_block_bypass) : kv_ring()) < 1024 || ((size_t) n_kv_ * head_dim_) % 16 != 0 || ((size_t) n_kv_ * (head_dim_ / 32) * 2) % 16 != 0)
-            throw std::runtime_error("--kv-block-cache needs --kv-resident of at least 1,024 and 16-byte K/V rows");
+        if ((kv_staged_ ? kv_stage_resident_ - 4 * (hk_cache() + opt_.kv_block_bypass) : kv_ring()) < 2 * kHkSlack || ((size_t) n_kv_ * head_dim_) % 16 != 0 || ((size_t) n_kv_ * (head_dim_ / 32) * 2) % 16 != 0)
+            throw std::runtime_error("--kv-block-cache needs a ring of at least 128 rows (the command line asks for 1,024) and 16-byte K/V rows");
     }
 
     if (has_ple_ && runs(ple_layer_)) {
@@ -3375,7 +3380,10 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     const long long* at = recording_ ? at_ : nullptr;
     const bool q8 = codes_read();
 
-    const bool use_qsa = B.idx_block > 0 && (at ? (room(n) > idx_top_k_) : (pos + n > qsa_dense_limit(B.idx_block)));
+    // (the cut cache's recorded layers always take QSA: its top-k returns every cell while there are few, and the dense branch
+    // below reads rows 0..pos by cell, which a wrapped ring does not hold)
+    const bool use_qsa = B.idx_block > 0 && ((recording_ && kv_ring() > 0 && hk_recordable(B, n)) ||
+                                             (at ? (room(n) > idx_top_k_) : (pos + n > qsa_dense_limit(B.idx_block))));
     // Always update QSA indexer raw ring and pooled keys (even while pos+n <= 2051) so later long context has all pools!
 #if defined(STRATA_GPU_METAL)
     if (B.idx_block > 0) {
@@ -3440,7 +3448,9 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             // (a recorded call's pieces after the first score from the card's position plus their offset)
             const long long* at_c = at;
             if (hk_rec && at && off > 0) {
+#if !defined(STRATA_GPU_METAL)
                 q4_hk_at_add(at, off, hk_at_off_ + piece, st_);
+#endif
                 at_c = hk_at_off_ + piece;
             }
             q4_qsa_score(idx_q_ + (size_t) off * iq, S.idx_pool, score_, max_blocks, max_blocks,
@@ -4022,6 +4032,10 @@ void Qwen4::on_keep(int64_t pos0, int n) {
 }
 
 void Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t pos, int n, const long long* at) {
+#if defined(STRATA_GPU_METAL)
+    (void) CS, (void) q, (void) out, (void) m, (void) pos, (void) n, (void) at;   // (CUDA and HIP only: hostkv_on() is false here)
+    return;
+#else
     // The selected cells become rows of the VRAM arrays: the ring's, or a block cache slot's (a miss is copied from the pinned
     // rows first), and the attend kernels run on them as they do on a full cache: the same bits.
     const int ring = kv_ring();
@@ -4034,9 +4048,14 @@ void Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
                     kHkSlack, ring, hk_cache(), opt_.kv_block_bypass, L, hk_scratch_, (int) crow, (int) srow, st_);
     q4_qsa_attend(q, nullptr, nullptr, Kvq8{CS.k_codes, CS.k_scales}, Kvq8{CS.v_codes, CS.v_scales}, hk_ids_, qsa_sel_cap_,
                   qsa_sel_count_, out, score_, score_floats_, head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
+#endif
 }
 
 void Qwen4::store_hk(CacheSlot& S, int n) {
+#if defined(STRATA_GPU_METAL)
+    (void) S, (void) n;
+    return;
+#else
     const int ring = kv_ring();
     const int kv_stride = n_kv_ * head_dim_;
     const size_t crow = (size_t) kv_stride, srow = (size_t) (kv_stride / 32) * sizeof(uint16_t);
@@ -4046,6 +4065,7 @@ void Qwen4::store_hk(CacheSlot& S, int n) {
     L.k_codes = S.k_codes; L.k_scales = S.k_scales; L.v_codes = S.v_codes; L.v_scales = S.v_scales;
     L.h_k_codes = S.h_k_codes; L.h_k_scales = S.h_k_scales; L.h_v_codes = S.h_v_codes; L.h_v_scales = S.h_v_scales;
     q4_hk_mirror(L, at_, 0, n, ring, (int) crow, (int) srow, st_);
+#endif
 }
 
 // The cache's entries and the counters start empty (a recorded graph cannot do it: it would repeat).
@@ -4476,6 +4496,9 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
 void Qwen4::sync_hot_ring(int64_t pos) {
     const int ring = kv_ring();
     if (ring <= 0) return;
+    // The ring is rebuilt for a state that was rewound (load_extra()) or a layout that changed: cells older than the ring may have been
+    // rewritten since a block that holds them was cached.
+    if (hostkv_on()) hk_clear_all();
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "sync_hot_ring kv_stream");
     prefetched_il_ = -1;
     if (pos <= 0) return;

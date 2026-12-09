@@ -531,7 +531,7 @@ private:
     static constexpr int kHkRows = 32;
     // A window of guessed tokens writes its rows into the ring before it is checked; the ones that are turned down leave
     // the oldest cells of the ring overwritten. The cells that close to the ring's old end come from the pinned rows.
-    static constexpr int kHkSlack = 64;                         ///< rows a q4_hk_translate() call takes (decode windows)
+    static constexpr int kHkSlack = 64;                         ///< cells at the ring's old end that are read from the pinned rows (the engine's windows are at most 8)
     void hk_clear_all();                                       ///< empties every layer's cache
     int32_t* h_sel_count_ = nullptr;
     void* h_qsa_k_ = nullptr;

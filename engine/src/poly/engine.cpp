@@ -2129,7 +2129,16 @@ void* Engine::kv_alloc_lazy(size_t bytes, int per) {
         Kv k;
         k.bytes = bytes;
         k.per = per;
+#ifdef STRATA_VMM_EQUAL_PIECES
+        if (!pool_on_ && vmm_equal_pieces()) {   // (as kv_alloc())
+            const size_t unit = vmm_unit(grain_), piece = (size_t) ((kv_grow() + per - 1) / per) * bytes;
+            vmm_reserve(k, up_to(all, up_to(std::min(piece, up_to(all, unit)), unit)));
+        } else {
+            vmm_reserve(k, all);
+        }
+#else
         vmm_reserve(k, all);
+#endif
         kv_lazy_.push_back(std::move(k));
         p = (void*) kv_lazy_.back().base;
     }
@@ -2144,7 +2153,16 @@ void Engine::cover_lazy(int64_t end) {
     const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
     size_t more = 0;
     for (const Kv& k : kv_lazy_) {
+#ifdef STRATA_VMM_EQUAL_PIECES
+        const size_t piece = pool_on_ ? pg_
+                             : !vmm_equal_pieces()
+                                 ? grain_
+                                 : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, size(k),
+                                             (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
+        const size_t want = std::min(up_to(size(k), piece), k.reserved);
+#else
         const size_t want = std::min(up_to(size(k), pool_on_ ? pg_ : grain_), k.reserved);
+#endif
         if (want > k.mapped) more += want - k.mapped;
     }
     if (more == 0) return;
@@ -2282,7 +2300,7 @@ void Engine::cover(int64_t end) {
     try {
         cover_rows(end);
     } catch (const KvFull& e) {
-        if (!kv_staged_ || kv_demoted_ || pos_ <= 0) throw;
+        if (!kv_staged_ || kv_demoted_ || kv_promoting_ || pos_ <= 0) throw;
         std::fprintf(stderr, "strata-poly: %s; cutting the attention cache at %lld tokens and reading on through the ring\n",
                      e.what(), (long long) pos_);
         demote_kv(/*force=*/true);
@@ -2411,10 +2429,18 @@ void Engine::demote_kv(bool force) {
     const auto t0 = std::chrono::steady_clock::now();
     ck(cudaDeviceSynchronize(), "demoting the attention cache");
     kv_to_host(pos_);   // the whole cache is in VRAM and nothing was written through: the pinned rows get it now
+    const int was_resident = opt_.kv_resident, was_cache = opt_.kv_block_cache;
     opt_.kv_resident = kv_stage_resident_;
     opt_.kv_block_cache = kv_stage_cache_;
     kv_demoted_ = true;
-    cover(kv_stage_resident_);   // the block cache's rows follow the ring's and are all used at once: map them before the refill
+    try {
+        cover(kv_stage_resident_);   // the block cache's rows follow the ring's and are all used at once: map them before the refill
+    } catch (...) {
+        opt_.kv_resident = was_resident;   // nothing else has changed yet: the cache stays whole
+        opt_.kv_block_cache = was_cache;
+        kv_demoted_ = false;
+        throw;
+    }
     kv_layout_changed();
     const size_t freed = trim_kv(pos_);
     const int had = cached_experts();
@@ -2429,16 +2455,32 @@ void Engine::demote_kv(bool force) {
                  double(freed) / double(1ull << 30), had, cached_experts());
 }
 
-void Engine::promote_kv() {
-    if (!kv_staged_ || !kv_demoted_) return;
+bool Engine::promote_kv() {
+    if (!kv_staged_ || !kv_demoted_) return false;
     const auto t0 = std::chrono::steady_clock::now();
     ck(cudaDeviceSynchronize(), "promoting the attention cache");
+    const int was_resident = opt_.kv_resident, was_cache = opt_.kv_block_cache;
     opt_.kv_resident = opt_.kv_block_cache = 0;
     kv_demoted_ = false;
-    kv_layout_changed();
+    kv_promoting_ = true;
+    try {
+        kv_layout_changed();   // maps the rows (cover() first), then copies them from the pinned rows
+    } catch (const KvFull& e) {
+        // the card cannot hold the whole cache now (the expert cache took the VRAM): back to the cut layout, whose rows have not
+        // been touched (restore_whole_from_host() maps before it copies)
+        kv_promoting_ = false;
+        opt_.kv_resident = was_resident;
+        opt_.kv_block_cache = was_cache;
+        kv_demoted_ = true;
+        kv_layout_changed();
+        std::fprintf(stderr, "strata-poly: %s; the attention cache stays cut\n", e.what());
+        return false;
+    }
+    kv_promoting_ = false;
     if (pos_ > 0)
         std::fprintf(stderr, "strata-poly: the attention cache is whole again for %lld tokens (%.0f ms)\n",
                      (long long) pos_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return true;
 }
 
 size_t Engine::trim_kv(int64_t end) {
@@ -5367,6 +5409,7 @@ void Engine::load(const Options& o) {
     if (!kv_.empty() && all_cached()) {
         size_t more = 0;
         for (const Kv& k : kv_) more += k.reserved - k.mapped;
+        for (const Kv& k : kv_lazy_) more += k.reserved - k.mapped;
         for (const Seq& q : seqs_)
             for (const Kv& k : q.kv) more += k.reserved - k.mapped;
         if ((int64_t) ((more + kArenaPiece) >> 20) + reserve_mib_ <= vram_free_mib()) {
