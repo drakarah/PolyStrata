@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 500" width="1260" height="500" font-family="system-ui,Segoe UI,Helvetica,Arial,sans-serif">
+<rect width="1260" height="500" fill="#ffffff"/>
+<text x="30" y="30" font-size="18" font-weight="700" fill="#111827">Why decode holds up: experts resident in VRAM at the end of the run</text>
+<text x="30" y="50" font-size="12" fill="#6b7280">RTX 4060 8 GB, Qwen4-35B-A3B UD-IQ4_XS, --kv q8_0, 1,024 generated tokens, one run per point (about 7% run to run). Staged: ring 4,096, swapover at 128K.</text>
+<text x="70" y="82" font-size="15" font-weight="600" fill="#111827">Experts held in VRAM (of 10,496)</text>
+<line x1="70" y1="390.0" x2="370" y2="390.0" stroke="#e5e7eb"/>
+<text x="62" y="394.0" font-size="11" text-anchor="end" fill="#6b7280">0</text>
+<line x1="70" y1="332.0" x2="370" y2="332.0" stroke="#e5e7eb"/>
+<text x="62" y="336.0" font-size="11" text-anchor="end" fill="#6b7280">640</text>
+<line x1="70" y1="274.0" x2="370" y2="274.0" stroke="#e5e7eb"/>
+<text x="62" y="278.0" font-size="11" text-anchor="end" fill="#6b7280">1,280</text>
+<line x1="70" y1="216.0" x2="370" y2="216.0" stroke="#e5e7eb"/>
+<text x="62" y="220.0" font-size="11" text-anchor="end" fill="#6b7280">1,920</text>
+<line x1="70" y1="158.0" x2="370" y2="158.0" stroke="#e5e7eb"/>
+<text x="62" y="162.0" font-size="11" text-anchor="end" fill="#6b7280">2,560</text>
+<line x1="70" y1="100.0" x2="370" y2="100.0" stroke="#e5e7eb"/>
+<text x="62" y="104.0" font-size="11" text-anchor="end" fill="#6b7280">3,200</text>
+<text x="70.0" y="408" font-size="11" text-anchor="middle" fill="#6b7280">6K</text>
+<text x="148.7" y="408" font-size="11" text-anchor="middle" fill="#6b7280">16K</text>
+<text x="199.2" y="408" font-size="11" text-anchor="middle" fill="#6b7280">30K</text>
+<text x="333.5" y="408" font-size="11" text-anchor="middle" fill="#6b7280">160K</text>
+<text x="370.0" y="408" font-size="11" text-anchor="middle" fill="#6b7280">252K</text>
+<text x="220.0" y="428" font-size="12" text-anchor="middle" fill="#374151">context (tokens, log scale)</text>
+<text x="24" y="245.0" font-size="12" text-anchor="middle" fill="#374151" transform="rotate(-90 24 245.0)">routed experts</text>
+<polyline points="70.0,130.2 148.7,139.2 199.2,146.9 333.5,237.5 370.0,304.8" fill="none" stroke="#6b7280" stroke-width="2.5"/>
+<circle cx="70.0" cy="130.2" r="3.5" fill="#6b7280"/>
+<circle cx="148.7" cy="139.2" r="3.5" fill="#6b7280"/>
+<circle cx="199.2" cy="146.9" r="3.5" fill="#6b7280"/>
+<circle cx="333.5" cy="237.5" r="3.5" fill="#6b7280"/>
+<circle cx="370.0" cy="304.8" r="3.5" fill="#6b7280"/>
+<polyline points="70.0,133.7 148.7,142.2 199.2,149.7 333.5,200.0 370.0,207.4" fill="none" stroke="#2563eb" stroke-width="2.5"/>
+<circle cx="70.0" cy="133.7" r="3.5" fill="#2563eb"/>
+<circle cx="148.7" cy="142.2" r="3.5" fill="#2563eb"/>
+<circle cx="199.2" cy="149.7" r="3.5" fill="#2563eb"/>
+<circle cx="333.5" cy="200.0" r="3.5" fill="#2563eb"/>
+<circle cx="370.0" cy="207.4" r="3.5" fill="#2563eb"/>
+<polyline points="333.5,168.2 370.0,175.6" fill="none" stroke="#7c3aed" stroke-width="2.5"/>
+<circle cx="333.5" cy="168.2" r="3.5" fill="#7c3aed"/>
+<circle cx="370.0" cy="175.6" r="3.5" fill="#7c3aed"/>
+<polyline points="70.0,135.3 148.7,135.3 199.2,135.3 333.5,135.3 370.0,135.3" fill="none" stroke="#ea580c" stroke-width="2.5" stroke-dasharray="6 4"/>
+<circle cx="70.0" cy="135.3" r="3.5" fill="#ea580c"/>
+<circle cx="148.7" cy="135.3" r="3.5" fill="#ea580c"/>
+<circle cx="199.2" cy="135.3" r="3.5" fill="#ea580c"/>
+<circle cx="333.5" cy="135.3" r="3.5" fill="#ea580c"/>
+<circle cx="370.0" cy="135.3" r="3.5" fill="#ea580c"/>
+<polyline points="374.0,135.3 384.0,135.3" fill="none" stroke="#ea580c" stroke-width="1" opacity="0.6"/>
+<text x="388.0" y="139.3" font-size="11.5" fill="#ea580c" font-weight="600">BasinKV (approximate)  2,810</text>
+<polyline points="374.0,175.6 384.0,175.6" fill="none" stroke="#7c3aed" stroke-width="1" opacity="0.6"/>
+<text x="388.0" y="179.6" font-size="11.5" fill="#7c3aed" font-weight="600">This PR, 4K-block cache  2,366</text>
+<polyline points="374.0,207.4 384.0,207.4" fill="none" stroke="#2563eb" stroke-width="1" opacity="0.6"/>
+<text x="388.0" y="211.4" font-size="11.5" fill="#2563eb" font-weight="600">This PR, 16K-block cache  2,015</text>
+<polyline points="374.0,304.8 384.0,304.8" fill="none" stroke="#6b7280" stroke-width="1" opacity="0.6"/>
+<text x="388.0" y="308.8" font-size="11.5" fill="#6b7280" font-weight="600">Default (KV in VRAM)  940</text>
+<text x="700" y="82" font-size="15" font-weight="600" fill="#111827">Share of expert uses served from VRAM</text>
+<line x1="700" y1="390.0" x2="1000" y2="390.0" stroke="#e5e7eb"/>
+<text x="692" y="394.0" font-size="11" text-anchor="end" fill="#6b7280">0%</text>
+<line x1="700" y1="332.0" x2="1000" y2="332.0" stroke="#e5e7eb"/>
+<text x="692" y="336.0" font-size="11" text-anchor="end" fill="#6b7280">20%</text>
+<line x1="700" y1="274.0" x2="1000" y2="274.0" stroke="#e5e7eb"/>
+<text x="692" y="278.0" font-size="11" text-anchor="end" fill="#6b7280">40%</text>
+<line x1="700" y1="216.0" x2="1000" y2="216.0" stroke="#e5e7eb"/>
+<text x="692" y="220.0" font-size="11" text-anchor="end" fill="#6b7280">60%</text>
+<line x1="700" y1="158.0" x2="1000" y2="158.0" stroke="#e5e7eb"/>
+<text x="692" y="162.0" font-size="11" text-anchor="end" fill="#6b7280">80%</text>
+<line x1="700" y1="100.0" x2="1000" y2="100.0" stroke="#e5e7eb"/>
+<text x="692" y="104.0" font-size="11" text-anchor="end" fill="#6b7280">100%</text>
+<text x="700.0" y="408" font-size="11" text-anchor="middle" fill="#6b7280">6K</text>
+<text x="778.7" y="408" font-size="11" text-anchor="middle" fill="#6b7280">16K</text>
+<text x="829.2" y="408" font-size="11" text-anchor="middle" fill="#6b7280">30K</text>
+<text x="963.5" y="408" font-size="11" text-anchor="middle" fill="#6b7280">160K</text>
+<text x="1000.0" y="408" font-size="11" text-anchor="middle" fill="#6b7280">252K</text>
+<text x="850.0" y="428" font-size="12" text-anchor="middle" fill="#374151">context (tokens, log scale)</text>
+<text x="654" y="245.0" font-size="12" text-anchor="middle" fill="#374151" transform="rotate(-90 654 245.0)">percent</text>
+<polyline points="700.0,152.8 778.7,179.5 829.2,166.1 963.5,194.5 1000.0,229.6" fill="none" stroke="#6b7280" stroke-width="2.5"/>
+<circle cx="700.0" cy="152.8" r="3.5" fill="#6b7280"/>
+<circle cx="778.7" cy="179.5" r="3.5" fill="#6b7280"/>
+<circle cx="829.2" cy="166.1" r="3.5" fill="#6b7280"/>
+<circle cx="963.5" cy="194.5" r="3.5" fill="#6b7280"/>
+<circle cx="1000.0" cy="229.6" r="3.5" fill="#6b7280"/>
+<polyline points="700.0,154.5 778.7,180.6 829.2,163.5 963.5,173.7 1000.0,178.3" fill="none" stroke="#2563eb" stroke-width="2.5"/>
+<circle cx="700.0" cy="154.5" r="3.5" fill="#2563eb"/>
+<circle cx="778.7" cy="180.6" r="3.5" fill="#2563eb"/>
+<circle cx="829.2" cy="163.5" r="3.5" fill="#2563eb"/>
+<circle cx="963.5" cy="173.7" r="3.5" fill="#2563eb"/>
+<circle cx="1000.0" cy="178.3" r="3.5" fill="#2563eb"/>
+<polyline points="963.5,165.5 1000.0,164.1" fill="none" stroke="#7c3aed" stroke-width="2.5"/>
+<circle cx="963.5" cy="165.5" r="3.5" fill="#7c3aed"/>
+<circle cx="1000.0" cy="164.1" r="3.5" fill="#7c3aed"/>
+<polyline points="700.0,155.4 778.7,175.1 829.2,183.2 963.5,180.3 1000.0,149.3" fill="none" stroke="#ea580c" stroke-width="2.5" stroke-dasharray="6 4"/>
+<circle cx="700.0" cy="155.4" r="3.5" fill="#ea580c"/>
+<circle cx="778.7" cy="175.1" r="3.5" fill="#ea580c"/>
+<circle cx="829.2" cy="183.2" r="3.5" fill="#ea580c"/>
+<circle cx="963.5" cy="180.3" r="3.5" fill="#ea580c"/>
+<circle cx="1000.0" cy="149.3" r="3.5" fill="#ea580c"/>
+<polyline points="1004.0,149.3 1014.0,149.3" fill="none" stroke="#ea580c" stroke-width="1" opacity="0.6"/>
+<text x="1018.0" y="153.3" font-size="11.5" fill="#ea580c" font-weight="600">BasinKV (approximate)  83%</text>
+<polyline points="1004.0,164.1 1014.0,165.3" fill="none" stroke="#7c3aed" stroke-width="1" opacity="0.6"/>
+<text x="1018.0" y="169.3" font-size="11.5" fill="#7c3aed" font-weight="600">This PR, 4K-block cache  78%</text>
+<polyline points="1004.0,178.3 1014.0,181.3" fill="none" stroke="#2563eb" stroke-width="1" opacity="0.6"/>
+<text x="1018.0" y="185.3" font-size="11.5" fill="#2563eb" font-weight="600">This PR, 16K-block cache  73%</text>
+<polyline points="1004.0,229.6 1014.0,229.6" fill="none" stroke="#6b7280" stroke-width="1" opacity="0.6"/>
+<text x="1018.0" y="233.6" font-size="11.5" fill="#6b7280" font-weight="600">Default (KV in VRAM)  55%</text>
+<text x="30" y="462" font-size="12" fill="#374151">Solid lines give exactly the same output as the default. The dashed line (BasinKV) attends to a selected subset of the context, so its output can differ.</text>
+<text x="30" y="482" font-size="12" fill="#374151">"This PR" keeps the KV cache in RAM and only a small cache in VRAM, so the VRAM goes to experts; a prompt is read first with the whole cache in VRAM ("staged").</text>
+</svg>
