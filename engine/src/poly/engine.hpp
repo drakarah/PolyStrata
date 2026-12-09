@@ -580,7 +580,7 @@ public:
     /// block cache once the prompt has ended at kv_stage_above tokens or more, promote_kv() maps it whole again.
     bool kv_staged() const { return kv_staged_; }
     bool kv_demoted() const { return kv_demoted_; }
-    void demote_kv();
+    void demote_kv(bool force = false);   // force: whatever the prompt's length (the cache does not fit any more)
     void promote_kv();
     void save_profile() const;
     /// Runtime host RAM floor enforcement: updates minimum free host RAM target (recursively across split cards)
@@ -1110,6 +1110,7 @@ protected:
     void* seq_alloc(size_t bytes, const char* what);
     /// VRAM in every attention cache for the rows below `end`, before a call writes them.
     void cover(int64_t end);
+    void cover_rows(int64_t end);   // cover() without --kv-stage-above's fall-back
 
     // VRAM mapped onto addresses reserved for the most it can be, a piece at a time (CUDA's virtual memory
     // management): it grows and shrinks at its end and keeps its address, which recorded launches hold.

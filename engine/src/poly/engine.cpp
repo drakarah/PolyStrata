@@ -2275,7 +2275,22 @@ void Engine::copy_seq(int from, int to) {
 // on.  The expert cache gives it up (shrink_cache()), as if the rows had been there when it was filled: the
 // reserve stays for what is recorded later.  A quarter of the reserve stays free whatever else took VRAM since
 // (mind_vram()).
+// --kv-stage-above reads a prompt with the whole attention cache in VRAM.  Where the card cannot map more of it, the cache is
+// cut here (the rows read so far go to the pinned RAM) and the rest of the prompt is read through the ring and the block cache:
+// slower, but a prompt as long as the pinned RAM holds is read.  A call starts here, so every row before pos_ is complete.
 void Engine::cover(int64_t end) {
+    try {
+        cover_rows(end);
+    } catch (const KvFull& e) {
+        if (!kv_staged_ || kv_demoted_ || pos_ <= 0) throw;
+        std::fprintf(stderr, "strata-poly: %s; cutting the attention cache at %lld tokens and reading on through the ring\n",
+                     e.what(), (long long) pos_);
+        demote_kv(/*force=*/true);
+        cover_rows(end);
+    }
+}
+
+void Engine::cover_rows(int64_t end) {
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced && opt_.kv_grow) {
         metal_cover(end);
@@ -2304,7 +2319,12 @@ void Engine::cover(int64_t end) {
         if (want > k.mapped) more += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
     }
     if (more > 0 && !ensure_vram_for_kv(more, /*allow_reclaim=*/true)) {
-        throw KvFull("not enough VRAM to grow the attention cache; existing rows are preserved");
+        char why[256];
+        std::snprintf(why, sizeof why,
+                      "not enough VRAM to grow the attention cache to %lld rows (%zu MiB more; the pool holds %zu MiB, the expert "
+                      "cache %zu MiB, the attention rows %zu MiB); existing rows are preserved",
+                      (long long) rows, more >> 20, vpool_bytes() >> 20, arena_.mapped >> 20, total_kv_mapped_bytes() >> 20);
+        throw KvFull(why);
     }
     // Map atomically across all KV tensors in pieces of kv_grow() rows; roll back on failure and throw KvFull.
     std::vector<size_t> prev_mapped;
@@ -2386,8 +2406,8 @@ void Engine::drop_all_recordings() {
 #endif
 }
 
-void Engine::demote_kv() {
-    if (!kv_staged_ || kv_demoted_ || pos_ < opt_.kv_stage_above) return;
+void Engine::demote_kv(bool force) {
+    if (!kv_staged_ || kv_demoted_ || (!force && pos_ < opt_.kv_stage_above)) return;
     const auto t0 = std::chrono::steady_clock::now();
     ck(cudaDeviceSynchronize(), "demoting the attention cache");
     kv_to_host(pos_);   // the whole cache is in VRAM and nothing was written through: the pinned rows get it now
