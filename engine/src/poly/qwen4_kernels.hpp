@@ -373,4 +373,49 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
                     const long long* at = nullptr);
 #endif
 
+// ---- 10. Opt-in host-resident attention K/V with a VRAM block cache (--kv-block-cache N; qwen4_hostkv.cu, CUDA only) ----
+
+/// One attention layer's cache: 32-way sets of 4-cell blocks, an entry being (age << 32) | (block + 1), 0 = empty.  The VRAM
+/// arrays hold `ring` resident rows first, then the cache's slots * 4 rows, then the bypass slots' rows; the mirror holds every
+/// row in pinned memory (device-readable).  Q8_0 K/V only.
+struct Q4HkLayer {
+    uint64_t* ent = nullptr;                                   ///< [slots]
+    int8_t* k_codes = nullptr; uint16_t* k_scales = nullptr;   ///< VRAM
+    int8_t* v_codes = nullptr; uint16_t* v_scales = nullptr;
+    const int8_t* h_k_codes = nullptr; const uint16_t* h_k_scales = nullptr;   ///< pinned mirror
+    const int8_t* h_v_codes = nullptr; const uint16_t* h_v_scales = nullptr;
+};
+
+/// Scratch the layers share (one stream): `mark` has an int per block of the context (zero between calls); `miss_blk` and
+/// `miss_slot` hold `miss_cap` ints; `counters` holds 16 ints, all zero before q4_hk_reset_counters(): see qwen4_hostkv.cu.
+struct Q4HkScratch {
+    int32_t* mark = nullptr;
+    int32_t* miss_blk = nullptr;
+    int32_t* miss_slot = nullptr;
+    int32_t* counters = nullptr;
+    int miss_cap = 0;
+};
+
+/// Rewrites `rows` rows of selected cell ids (sel_cap ints a row, sel_count[row] used) into rows of the layer's VRAM arrays:
+/// a cell at or after ring_lo is in the ring (cell % ring); any other cell's 4-cell block comes from the cache, a miss being
+/// copied from the mirror first.  `clock` rises with every call (>= 1).  When h_counters (pinned, 4 ints) is given, the
+/// counters are copied there after the launches: [0] misses, [1] bypass slots used.  A call that needs more bypass slots than it has (or
+/// more distinct blocks than `miss_cap`) traps: a wrong K/V row is never attended to.
+void q4_hk_translate(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
+                     long long ring_lo, const long long* at, int n_call, int slack, int ring, int slots, int bypass,
+                     const Q4HkLayer& L, const Q4HkScratch& S, int crow, int srow, void* stream);
+/// `ring_lo`: the oldest cell the ring holds.  With `at` (the device's position of the call's first token, for a recorded
+/// graph) it is max(0, *at + n_call - ring + slack) instead.  The clock of the cache's ages is on the card (ticked a call).
+/// The newest `rows` rows from the ring (where the store put them) to the pinned mirror, from position *at (or `pos`).
+void q4_hk_mirror(const Q4HkLayer& L, const long long* at, long long pos, int rows, int ring, int crow, int srow, void* stream);
+/// out = *at + off, on the card.
+void q4_hk_at_add(const long long* at, int off, long long* out, void* stream);
+/// Sets the scratch for the first call: empty counters, clock 1 (the run's totals stay).
+void q4_hk_reset_counters(const Q4HkScratch& S, void* stream);
+/// Blocks missed, bypass slots used and calls over the whole run (waits for the device).
+void q4_hk_totals(const Q4HkScratch& S, unsigned long long* misses, unsigned long long* bypassed, unsigned long long* calls);
+/// Empties a layer's cache (a sequence switch, a prompt-cache load, a truncation).
+void q4_hk_clear(uint64_t* ent, int slots, void* stream);
+bool q4_hk_supported();
+
 }  // namespace strata::poly
