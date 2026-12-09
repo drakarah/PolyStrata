@@ -352,9 +352,9 @@ this change):
 
 | Context | Default | This change, 16K blocks | This change, 4K blocks | BasinKV |
 |---|---|---|---|---|
-| 6K | 87.0 (2,867) | 82.6 (2,828) | not run | 81.3 (2,810) |
-| 16K | 86.7 (2,768) | 89.0 (2,734) | not run | 81.1 (2,810) |
-| 30K | 83.9 (2,682) | 81.3 (2,652) | not run | 81.8 (2,810) |
+| 6K | 87.0 (2,867) | 82.6 (2,828) | 87.2 (2,828) | 81.3 (2,810) |
+| 16K | 86.7 (2,768) | 89.0 (2,734) | 92.0 (2,734) | 81.1 (2,810) |
+| 30K | 83.9 (2,682) | 81.3 (2,652) | 84.0 (2,652) | 81.8 (2,810) |
 | 160K | 70.4 (1,683) | 75.2 (2,096) | 74.0 (2,447) | 80.3 (2,810) |
 | 252K | 62.3 (940) | 69.6 (2,015) | 74.2 (2,366) | 72.8 (2,810) |
 | 512K | stops: out of VRAM | 52.0 (1,805) | 61.6 (not recorded) | 61.0 (2,696) |
@@ -371,7 +371,8 @@ Prompt read, tokens/s:
 | 512K | stops: out of VRAM | 407 to 418 (cut at 262K, the rest read slowly) | 272 |
 
 - **Below the swapover** (128K here) the run is the default path, until the prompt ends past N: decode is within 3 to 5% of the
-  default (above it once, below it twice, inside the run-to-run spread) and the card holds 30 to 39 fewer experts, because the
+  default with 16K blocks (above it once, below it twice) and between 0.1% and 6% above it with 4K blocks, inside the
+  run-to-run spread both ways and the card holds 30 to 39 fewer experts, because the
   cut layout keeps separate arrays for K and V of each layer and each is mapped in whole 2 MiB pieces. The prompt is read at
   the same speed.
 - **Past it** decode is 7% (160K) and 12 to 19% (252K) faster than the default, and the experts the card holds are 1.2 to 2.5
