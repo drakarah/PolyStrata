@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 500" width="1260" height="500" font-family="system-ui,Segoe UI,Helvetica,Arial,sans-serif">
 <rect width="1260" height="500" fill="#ffffff"/>
 <text x="30" y="30" font-size="18" font-weight="700" fill="#111827">Same change on an AMD RX 5700 XT 8 GB (HIP): decode and prompt-read speed</text>
-<text x="30" y="50" font-size="12" fill="#6b7280">RX 5700 XT 8 GB, Windows, ROCm, Qwen4-35B-A3B UD-IQ4_XS, the desktop serve config (expert profile, --vram-pool), 1,024 generated tokens, one run per point. Staged: ring 4,096 + 4,096 blocks, switch-over at 128K.</text>
+<text x="30" y="50" font-size="12" fill="#6b7280">RX 5700 XT 8 GB, Windows, ROCm, Qwen4 UD-IQ4_XS, the desktop serve config, 1,024 generated tokens, one run per point; the 6K staged prompt read is the median of 18 runs (the first runs of two batches read 233 to 411, see the docs).</text>
 <text x="70" y="82" font-size="15" font-weight="600" fill="#111827">Decode speed (tok/s, higher is better)</text>
 <line x1="70" y1="390.0" x2="370" y2="390.0" stroke="#e5e7eb"/>
 <text x="62" y="394.0" font-size="11" text-anchor="end" fill="#6b7280">0</text>
@@ -66,8 +66,8 @@
 <circle cx="789.6" cy="164.6" r="3.5" fill="#6b7280"/>
 <circle cx="847.1" cy="164.1" r="3.5" fill="#6b7280"/>
 <circle cx="1000.0" cy="193.4" r="3.5" fill="#6b7280"/>
-<polyline points="700.0,283.6 789.6,167.0 847.1,165.5 1000.0,185.7" fill="none" stroke="#7c3aed" stroke-width="2.5"/>
-<circle cx="700.0" cy="283.6" r="3.5" fill="#7c3aed"/>
+<polyline points="700.0,170.4 789.6,167.0 847.1,165.5 1000.0,185.7" fill="none" stroke="#7c3aed" stroke-width="2.5"/>
+<circle cx="700.0" cy="170.4" r="3.5" fill="#7c3aed"/>
 <circle cx="789.6" cy="167.0" r="3.5" fill="#7c3aed"/>
 <circle cx="847.1" cy="165.5" r="3.5" fill="#7c3aed"/>
 <circle cx="1000.0" cy="185.7" r="3.5" fill="#7c3aed"/>

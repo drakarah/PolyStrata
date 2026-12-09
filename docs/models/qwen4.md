@@ -395,14 +395,14 @@ under the OS's budget for the process). Decode, tokens/s, and prompt read, token
 
 | Context | Default | This change | BasinKV | Prompt read: default | this change | BasinKV |
 |---|---|---|---|---|---|---|
-| 6K | 41.6 | 42.5 | 40.0 | 534 | 257 | 511 |
+| 6K | 41.6 | 42.5 | 40.0 | 534 | 530 | 511 |
 | 16K | 41.2 | 39.5 | 40.3 | 544 | 538 | 472 |
 | 30K | 40.1 | 35.8 | 36.1 | 545 | 542 | 403 |
 | 160K | 27.9 | 33.2 | 34.9 | 475 | 493 | 162 |
 
 - At 160K the cut gives decode 19% above the default (BasinKV 25% above), and the prompt is read as fast as by default
   (BasinKV: a third of it).
-- The prompt read at 6K with this change measured 257 tokens/s in the table, and 233, 411 and 315 in a repeat batch (plain:
+- The prompt read at 6K with this change is shown as the median of 18 runs (530 tokens/s). It measured 257 tokens/s in the table, and 233, 411 and 315 in a repeat batch (plain:
   467 to 534). Those were the first runs of a batch after the machine had been idle (one plain run, the first of its batch,
   was also slow at 467). Of the 17 staged runs since, in serve mode and one-shot mode and with 1, 64 and 1,024 generated tokens,
   16 read at 528 to 533 tokens/s, the same as plain, and one at 403 (a first run again); the logs of the slow runs show no
