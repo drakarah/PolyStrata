@@ -345,7 +345,7 @@ allocated for the whole `--max-context` at load, 10.9 KB a token (2.85 GB at 262
 
 RTX 4060 8 GB (Linux, 8 CPU threads), UD-IQ4_XS, `--kv q8_0 --vram-pool --vram-reserve-mib 384 --ram-experts-mib -1
 --stage-next 1 --ple-direct`, draft on, 1,024 generated tokens (shorter runs understate every mode: the expert cache keeps
-filling while a run decodes), one run per cell, about 7% run to run on this box. "Default" is plain `--kv q8_0`; "this change"
+filling while a run decodes; 512 at 512K), one run per cell, about 7% run to run on this box. "Default" is plain `--kv q8_0`; "this change"
 is the recommended setting but 16,384 blocks where two numbers are given; BasinKV is `--basinkv` with its default flags.
 Decode, tokens/s (experts in VRAM at the end of the run, read from the engine's expert count by a one-line log that is not part of
 this change):
@@ -357,6 +357,7 @@ this change):
 | 30K | 83.9 (2,682) | 81.3 (2,652) | not run | 81.8 (2,810) |
 | 160K | 70.4 (1,683) | 75.2 (2,096) | 74.0 (2,447) | 80.3 (2,810) |
 | 252K | 62.3 (940) | 69.6 (2,015) | 74.2 (2,366) | 72.8 (2,810) |
+| 512K | stops: out of VRAM | 52.0 (1,805) | 61.6 (not recorded) | 61.0 (2,696) |
 
 Prompt read, tokens/s:
 
@@ -367,6 +368,7 @@ Prompt read, tokens/s:
 | 30K | 1,958 | 1,866 | 1,424 |
 | 160K | 1,961 | 1,955 | 676 |
 | 252K | 1,925 | 1,925 | 486 |
+| 512K | stops: out of VRAM | 407 to 418 (cut at 262K, the rest read slowly) | 272 |
 
 - **Below the swapover** (128K here) the run is the default path, until the prompt ends past N: decode is within 3 to 5% of the
   default (above it once, below it twice, inside the run-to-run spread) and the card holds 30 to 39 fewer experts, because the
