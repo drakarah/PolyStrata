@@ -306,7 +306,8 @@ tokens out. On an RTX 4060 (Linux, a pinned copy of the experts) the same prompt
 
 ## Exact long-context attention cache in RAM: `--kv-block-cache` and `--kv-stage-above`
 
-Opt-in and off by default. `strata-poly`, Qwen4, `--kv q8_0`, one sequence, CUDA and HIP. The default path is unchanged: with
+Opt-in and off by default. `strata-poly`, Qwen4, one sequence, CUDA and HIP. **`--kv q8_0` only**: the default KV
+format (`fp16`) and `nvfp4` and `q4_0` are refused at start-up and need a follow-up change. The default path is unchanged: with
 the experts frozen (`STRATA_GPU_EXPERTS=256 STRATA_FREEZE_EXPERTS=1`) and these settings off, the tokens are the same, bit
 for bit, as on the commit before them.
 
@@ -440,6 +441,9 @@ matters most; use this where every selected block must be exact. The quality los
 
 ### Limits
 
+- **KV format: `--kv q8_0` only.** Anyone on the default `fp16` KV cannot use this yet, and moving to `q8_0` changes the
+  output slightly (not measured against fp16); `nvfp4` and `q4_0` are not covered either. Each format needs its own copy
+  kernels and its own exactness proof, so they are left to a follow-up change.
 - **A prompt that does not fit VRAM whole.** A prompt is read with the whole cache in VRAM; where the card cannot map more of it
   the cache is cut there and the rest of the prompt is read from the cut cache through the per-token gather (about 220
   tokens/s). Plain `--kv q8_0` stops with "not enough VRAM to grow the attention cache" at that point. Measured on the RTX 4060
