@@ -89,6 +89,14 @@ void Qwen4::begin_pass() {
 
 Qwen4::~Qwen4() {
     stop_ple_warmer();
+    if (hk_scratch_.counters != nullptr) {
+        unsigned long long missed = 0, bypassed = 0, calls = 0;
+        try { q4_hk_totals(hk_scratch_, &missed, &bypassed, &calls); } catch (...) {}
+        if (calls > 0)
+            std::fprintf(stderr, "strata-poly: host-KV block cache: %llu calls, %.1f blocks missed a call (of up to %d selected), "
+                                 "%.3f through the bypass\n",
+                         calls, (double) missed / (double) calls, qsa_sel_cap_ / 4, (double) bypassed / (double) calls);
+    }
     if (bell_pending_) bell_unwind();
     if (st_) cudaStreamSynchronize(cs(st_));
 #if !defined(STRATA_GPU_METAL)
@@ -554,7 +562,7 @@ void Qwen4::load_layer(int il) {
     B.has_ple = has_ple_ && il == ple_layer_;
     B.idx_block = B.gdn ? 0 : compress_ratios_[(size_t) il];
 
-    L.fixed = B.gdn || kv_ring() == 0;
+    L.fixed = B.gdn || kv_ring() == 0 || hk_layer(B);   // (the block cache serves a cut cache's attention layer in a graph)
 
     if (B.has_ple) {
         B.ple_key = mat("ple_key.weight", ple_dim_, hc_dim_);
@@ -1010,7 +1018,7 @@ void Qwen4::upload_loop_adapter() {
 }
 
 void Qwen4::alloc_caches() {
-    const int ring = kv_ring();
+    const int ring = kv_ring_alloc();
     if (ring > 0 && !axes_)
         std::fprintf(stderr, "strata-poly: Qwen4 KV resident: %d cells in VRAM, %d in pinned RAM\n",
                      ring, opt_.max_context);
@@ -1123,10 +1131,20 @@ void Qwen4::alloc_caches() {
                 S.v_scales = (uint16_t*) kv_alloc(scales_row, 1);
                 if (ring > 0 && !axes_) {
                     const size_t full = (size_t) opt_.max_context;
-                    S.h_k_codes = (int8_t*) hmalloc(full * codes_row, "pinned RAM attention k_codes");
-                    S.h_k_scales = (uint16_t*) hmalloc(full * scales_row, "pinned RAM attention k_scales");
-                    S.h_v_codes = (int8_t*) hmalloc(full * codes_row, "pinned RAM attention v_codes");
-                    S.h_v_scales = (uint16_t*) hmalloc(full * scales_row, "pinned RAM attention v_scales");
+#if defined(STRATA_USE_HIP)
+                    // the block cache's kernel reads these rows over PCIe: mapped and coherent, as the doorbell (a plain
+                    // hipHostMalloc's rows may be read from a cache that the host's DMA writes do not reach)
+                    const bool hk_live = hk_cache() > 0;
+#else
+                    const bool hk_live = false;
+#endif
+                    S.h_k_codes = (int8_t*) hmalloc(full * codes_row, "pinned RAM attention k_codes", hk_live);
+                    S.h_k_scales = (uint16_t*) hmalloc(full * scales_row, "pinned RAM attention k_scales", hk_live);
+                    S.h_v_codes = (int8_t*) hmalloc(full * codes_row, "pinned RAM attention v_codes", hk_live);
+                    S.h_v_scales = (uint16_t*) hmalloc(full * scales_row, "pinned RAM attention v_scales", hk_live);
+                    if (hostkv_planned() && B.idx_block > 0)
+                        S.hk_ent = (uint64_t*) seq_alloc((size_t) hk_cache() * sizeof(uint64_t),
+                                                         "host-KV block cache entries");
                 }
             } else {
                 S.keys = (uint16_t*) kv_alloc(row, 1);
@@ -1144,6 +1162,10 @@ void Qwen4::alloc_caches() {
                     // Under --kv-resident, kv_alloc() caps reservations to opt_.kv_resident rows, whereas QSA
                     // pools and scores every block across the full opt_.max_context (512 B per 4-token block).
                     const size_t n_blocks = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block);
+                    // --kv-stage-above reads prompts with the whole cache in VRAM: the pool grows with the context as
+                    // the other arrays do, not 335 MB at once (262,144 tokens) that the experts could have had
+                    if (kv_staged_) S.idx_pool = (float*) kv_alloc_lazy((size_t) idx_dim_ * sizeof(float), B.idx_block);
+                    else
                     S.idx_pool = (float*) seq_alloc(n_blocks * (size_t) idx_dim_ * sizeof(float),
                                                     "QSA indexer pool (streamed KV)");
                 } else {
@@ -1241,7 +1263,7 @@ void Qwen4::alloc_caches() {
     }
 
     if (ring > 0) {
-        const size_t srows = (size_t) std::max(kv_stage_rows(), qsa_sel_cap_ + 64);
+        const size_t srows = (size_t) std::max(std::min(ring, kKvStageRows), qsa_sel_cap_ + 64);
         q4_stage_srows_ = std::max((int) srows, opt_.prompt_batch > 0 ? opt_.prompt_batch : 2048);
         if (opt_.kv_format == KvFmt::kQ4_0) {
             q4_stage_k_ = (block_q4_0*) dmalloc((size_t) q4_stage_srows_ * q4_row, "KV Q4 write stage K");
@@ -1344,6 +1366,7 @@ void Qwen4::alloc_caches() {
 #endif
 #endif
     upload_loop_adapter();
+    if (hostkv_planned() && hk_scratch_.counters != nullptr) hk_init_state();   // (assign_scratch() runs before this)
 }
 
 void Qwen4::assign_scratch() {
@@ -1451,6 +1474,25 @@ void Qwen4::assign_scratch() {
     idx_kraw_ = at(layout.b[9]);
     qsa_sel_ids_ = (int32_t*) at(layout.b[10]);
     qsa_sel_count_ = (int32_t*) at(layout.b[11]);
+    if (hostkv_planned() && qsa_sel_cap_ > 0 && hk_ids_ == nullptr) {   // assign_scratch() runs more than once: allocate once
+        const size_t miss_cap = (size_t) kHkRows * (size_t) (qsa_sel_cap_ / 4 + 2);
+        const size_t blocks = (size_t) (opt_.max_context + 3) / 4 + 8;
+        hk_scratch_.mark = (int32_t*) dmalloc(blocks * sizeof(int32_t), "host-KV block marks");
+        hk_scratch_.miss_blk = (int32_t*) dmalloc(miss_cap * sizeof(int32_t), "host-KV miss list");
+        hk_scratch_.miss_slot = (int32_t*) dmalloc(miss_cap * sizeof(int32_t), "host-KV miss slots");
+        hk_scratch_.counters = (int32_t*) dmalloc(16 * sizeof(int32_t), "host-KV counters");
+        ck(cudaMemset(hk_scratch_.counters, 0, 16 * sizeof(int32_t)), "host-KV counters");
+        hk_scratch_.miss_cap = (int) miss_cap;
+        hk_ids_ = (int32_t*) dmalloc((size_t) kHkRows * (size_t) qsa_sel_cap_ * sizeof(int32_t), "host-KV translated ids");
+        hk_at_off_ = (long long*) dmalloc((size_t) kHkRows * sizeof(long long), "host-KV piece positions");
+        ck(cudaMemset(hk_scratch_.mark, 0, blocks * sizeof(int32_t)), "host-KV mark");
+        hk_init_state();
+        std::fprintf(stderr, "strata-poly: Qwen4 host-KV block cache: %d blocks + %d bypass a layer, %d rows resident\n",
+                     hk_cache(), opt_.kv_block_bypass,
+                     kv_staged_ ? kv_stage_resident_ - 4 * (hk_cache() + opt_.kv_block_bypass) : kv_ring());
+        if ((kv_staged_ ? kv_stage_resident_ - 4 * (hk_cache() + opt_.kv_block_bypass) : kv_ring()) < 1024 || ((size_t) n_kv_ * head_dim_) % 16 != 0 || ((size_t) n_kv_ * (head_dim_ / 32) * 2) % 16 != 0)
+            throw std::runtime_error("--kv-block-cache needs --kv-resident of at least 1,024 and 16-byte K/V rows");
+    }
 
     if (has_ple_ && runs(ple_layer_)) {
         ple_k_ = at(0);
@@ -1474,7 +1516,7 @@ void Qwen4::assign_scratch() {
         work_halves_ = kQ8WorkRows * (size_t) n_kv_ * (size_t) head_dim_;
         q8w_ = fbuf((2 * work_halves_ + 1) / 2);
     }
-    if (kv_ring() > 0 || basinkv_on()) {
+    if (kv_ring_alloc() > 0 || basinkv_on()) {
         part_out_ = fbuf(heads);
         part_ml_ = fbuf(4 * n * (size_t) n_head_);
     }
@@ -2377,7 +2419,8 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
         return;
     }
     if (kv_ring() > 0) {
-        store_ring(S, pos, n, k_, v_);
+        if (recording_ && hk_recordable(B, n)) store_hk(S, n);   // the rows by kernels, reading the position the card holds
+        else store_ring(S, pos, n, k_, v_);
         return;
     }
     const int kv_stride = n_kv_ * head_dim_;
@@ -2912,7 +2955,11 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
     const bool q8 = codes_read();
     const int top_blocks = qsa_top_blocks(B.idx_block);
     const int max_blocks = (int) ((pos + n) / B.idx_block);
-    const int q_chunk = std::max(1, std::min(n, (int) (score_floats_ / std::max(1, max_blocks))));
+    int q_chunk = std::max(1, std::min(n, (int) (score_floats_ / std::max(1, max_blocks))));
+    if (hostkv_on() && n <= kHkRows && qsa_sel_cap_ > 0) {
+        // a call's rows may each miss every block they select: take as many rows at once as the cache and its bypass can hold
+        q_chunk = std::min(q_chunk, hk_rows_per_call());
+    }
     const size_t kv_stride = (size_t) n_kv_ * head_dim_;
     const size_t hq = (size_t) n_head_ * head_dim_;
     const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
@@ -2944,6 +2991,15 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
                           score_, score_floats_, head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
             continue;
         }
+#if !defined(STRATA_GPU_METAL)
+        if (hostkv_on() && CS.hk_ent != nullptr && m <= hk_rows_per_call() && q8 && hk_ids_ != nullptr) {   // (more rows may need more slots than the cache and its bypass hold: the gather below takes them)
+            // The selected cells become rows of the VRAM arrays: the ring's, or a block cache slot's (a miss is copied from
+            // the pinned rows first), and the attend kernels run on them as they do on a full cache: the same bits.
+            if (!hk_ready_) hk_clear_all();   // seq_alloc() memory is not zeroed
+            hk_attend(CS, q + (size_t) off * hq, out + (size_t) off * hq, m, pos, n, nullptr);
+            continue;
+        }
+#endif
         ck(cudaMemcpyAsync(h_sel_ids_, qsa_sel_ids_, (size_t) m * (size_t) qsa_sel_cap_ * sizeof(int32_t),
                            cudaMemcpyDeviceToHost, cs(st_)), "qsa sel_ids d2h");
         ck(cudaMemcpyAsync(h_sel_count_, qsa_sel_count_, (size_t) m * sizeof(int32_t),
@@ -3062,7 +3118,21 @@ int Qwen4::tail_key(int il, int) const {
     return pass_of(il);
 }
 
-void Qwen4::on_keep_truncate(int64_t new_pos, int, int) {
+void Qwen4::hk_clear_all() {
+#if !defined(STRATA_GPU_METAL)
+    for (const CacheSlot& S : slots_) {
+        if (S.hk_ent == nullptr) continue;
+        q4_hk_clear(S.hk_ent, hk_cache(), st_);
+        hk_ready_ = true;
+    }
+    if (hk_scratch_.counters != nullptr) q4_hk_reset_counters(hk_scratch_, st_);   // the clock starts again at 1
+#endif
+}
+
+void Qwen4::on_keep_truncate(int64_t new_pos, int kept, int) {
+    // A cached block is older than the newest call's rows by the whole ring, and a speculative window rewinds only its own
+    // rows: nothing cached is rewritten unless the window is as long as the ring.
+    if (hostkv_on() && kept + 8 >= kv_ring()) hk_clear_all();
     if (!basinkv_) return;
     for (const CacheSlot& S : slots_) {
         if (S.il < n_layer_ && runs(S.il) && S.basin_layer >= 0)
@@ -3296,7 +3366,9 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     const int slot_idx = (int) (&S - slots_.data());
     if (rows_of_) return attn_rows(B, S, il, n);
     if (basinkv_on()) return attn_basinkv(B, S, il, pos, n);
-    if (kv_ring() > 0) return attn_run_stream(B, S, slot_idx, pos, n);
+    // The cut cache's attention layers are recorded like the others when the block cache serves them: its steps are kernels only
+    // (no host gather), so the graph keeps one launch a token. Otherwise they run one layer at a time.
+    if (kv_ring() > 0 && !(recording_ && hk_recordable(B, n))) return attn_run_stream(B, S, slot_idx, pos, n);
 
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
@@ -3355,17 +3427,30 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         const int max_blocks = at ? (room(n) / B.idx_block) : (int) ((pos + n) / B.idx_block);
         const size_t hq = (size_t) n_head_ * head_dim_;
         const size_t iq = (size_t) idx_heads_ * idx_dim_;
-        const int q_chunk = at ? n : std::max(1, std::min(n, (int) (score_floats_ / std::max(1, max_blocks))));
+        int q_chunk = at ? n : std::max(1, std::min(n, (int) (score_floats_ / std::max(1, max_blocks))));
+        const bool hk_rec = kv_ring() > 0 && hk_recordable(B, n);
+        if (hk_rec) q_chunk = std::min(q_chunk, hk_rows_per_call());
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-        bool try_v3_fused = q4_qsa_v3_enabled();
+        bool try_v3_fused = q4_qsa_v3_enabled() && !hk_rec;
         bool all_v3_fused = try_v3_fused;
 #endif
-        for (int off = 0; off < n; off += q_chunk) {
+        int piece = 0;
+        for (int off = 0; off < n; off += q_chunk, ++piece) {
             const int m = std::min(q_chunk, n - off);
+            // (a recorded call's pieces after the first score from the card's position plus their offset)
+            const long long* at_c = at;
+            if (hk_rec && at && off > 0) {
+                q4_hk_at_add(at, off, hk_at_off_ + piece, st_);
+                at_c = hk_at_off_ + piece;
+            }
             q4_qsa_score(idx_q_ + (size_t) off * iq, S.idx_pool, score_, max_blocks, max_blocks,
-                         idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at);
+                         idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at_c);
             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                        top_blocks, B.idx_block, pos + off, m, st_, at);
+                        top_blocks, B.idx_block, pos + off, m, st_, at_c);
+            if (hk_rec) {
+                hk_attend(S, q_ + (size_t) off * hq, att_ + (size_t) off * hq, m, pos, n, at);
+                continue;
+            }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
             if (try_v3_fused) {
                 const float* qg_sub = qg_ + (size_t) off * (2 * hq);
@@ -3936,7 +4021,85 @@ void Qwen4::on_keep(int64_t pos0, int n) {
     df2_pending_n_ = n;
 }
 
+void Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t pos, int n, const long long* at) {
+    // The selected cells become rows of the VRAM arrays: the ring's, or a block cache slot's (a miss is copied from the pinned
+    // rows first), and the attend kernels run on them as they do on a full cache: the same bits.
+    const int ring = kv_ring();
+    const size_t crow = (size_t) n_kv_ * head_dim_, srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+    Q4HkLayer L;
+    L.ent = CS.hk_ent;
+    L.k_codes = CS.k_codes; L.k_scales = CS.k_scales; L.v_codes = CS.v_codes; L.v_scales = CS.v_scales;
+    L.h_k_codes = CS.h_k_codes; L.h_k_scales = CS.h_k_scales; L.h_v_codes = CS.h_v_codes; L.h_v_scales = CS.h_v_scales;
+    q4_hk_translate(qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, m, hk_ids_, std::max<int64_t>(0, pos + n - ring + kHkSlack), at, n,
+                    kHkSlack, ring, hk_cache(), opt_.kv_block_bypass, L, hk_scratch_, (int) crow, (int) srow, st_);
+    q4_qsa_attend(q, nullptr, nullptr, Kvq8{CS.k_codes, CS.k_scales}, Kvq8{CS.v_codes, CS.v_scales}, hk_ids_, qsa_sel_cap_,
+                  qsa_sel_count_, out, score_, score_floats_, head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
+}
+
+void Qwen4::store_hk(CacheSlot& S, int n) {
+    const int ring = kv_ring();
+    const int kv_stride = n_kv_ * head_dim_;
+    const size_t crow = (size_t) kv_stride, srow = (size_t) (kv_stride / 32) * sizeof(uint16_t);
+    store_q8_at(k_, S.k_codes, S.k_scales, kv_stride, at_, n, ring, st_, 0);
+    store_q8_at(v_, S.v_codes, S.v_scales, kv_stride, at_, n, ring, st_, 0);
+    Q4HkLayer L;
+    L.k_codes = S.k_codes; L.k_scales = S.k_scales; L.v_codes = S.v_codes; L.v_scales = S.v_scales;
+    L.h_k_codes = S.h_k_codes; L.h_k_scales = S.h_k_scales; L.h_v_codes = S.h_v_codes; L.h_v_scales = S.h_v_scales;
+    q4_hk_mirror(L, at_, 0, n, ring, (int) crow, (int) srow, st_);
+}
+
+// The cache's entries and the counters start empty (a recorded graph cannot do it: it would repeat).
+void Qwen4::hk_init_state() {
+#if !defined(STRATA_GPU_METAL)
+    if (hk_scratch_.counters != nullptr) q4_hk_reset_counters(hk_scratch_, st_);
+    for (const CacheSlot& S : slots_)
+        if (S.hk_ent != nullptr) ck(cudaMemsetAsync(S.hk_ent, 0, (size_t) hk_cache() * sizeof(uint64_t), cs(st_)), "host-KV entries");
+    ck(cudaStreamSynchronize(cs(st_)), "host-KV state");
+    hk_ready_ = true;
+#endif
+}
+
+void Qwen4::kv_layout_changed() {
+    // The attention layers are recorded with the others while the cache is whole in VRAM, and run one layer at a time
+    // (streamed) while it is cut to a ring: the plan and the recordings follow.
+    for (size_t il = 0; il < layers_.size() && il < blocks_.size(); ++il)
+        layers_[il].fixed = blocks_[il].gdn || kv_ring() == 0 || hk_layer(blocks_[il]);
+    drop_all_recordings();
+    if (kv_ring() > 0) {
+        if (hostkv_on()) hk_clear_all();
+        sync_hot_ring(pos_);            // the ring's rows from the pinned ones
+    } else {
+        restore_whole_from_host(pos_);  // every row back in VRAM, where its cell is
+    }
+}
+
+void Qwen4::kv_to_host(int64_t pos) {
+    if (pos <= 0 || opt_.kv_format != KvFmt::kQ8_0) return;
+    const size_t crow = (size_t) n_kv_ * head_dim_, srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+    for (const CacheSlot& B : slots_) {
+        if (!B.k_codes || !B.h_k_codes) continue;
+        ck(cudaMemcpy(B.h_k_codes, B.k_codes, (size_t) pos * crow, cudaMemcpyDeviceToHost), "kv_to_host k_codes");
+        ck(cudaMemcpy(B.h_k_scales, B.k_scales, (size_t) pos * srow, cudaMemcpyDeviceToHost), "kv_to_host k_scales");
+        ck(cudaMemcpy(B.h_v_codes, B.v_codes, (size_t) pos * crow, cudaMemcpyDeviceToHost), "kv_to_host v_codes");
+        ck(cudaMemcpy(B.h_v_scales, B.v_scales, (size_t) pos * srow, cudaMemcpyDeviceToHost), "kv_to_host v_scales");
+    }
+}
+
+void Qwen4::restore_whole_from_host(int64_t pos) {
+    if (pos <= 0 || opt_.kv_format != KvFmt::kQ8_0) return;
+    cover(pos);
+    const size_t crow = (size_t) n_kv_ * head_dim_, srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+    for (const CacheSlot& B : slots_) {
+        if (!B.k_codes || !B.h_k_codes) continue;
+        ck(cudaMemcpy(B.k_codes, B.h_k_codes, (size_t) pos * crow, cudaMemcpyHostToDevice), "restore k_codes");
+        ck(cudaMemcpy(B.k_scales, B.h_k_scales, (size_t) pos * srow, cudaMemcpyHostToDevice), "restore k_scales");
+        ck(cudaMemcpy(B.v_codes, B.h_v_codes, (size_t) pos * crow, cudaMemcpyHostToDevice), "restore v_codes");
+        ck(cudaMemcpy(B.v_scales, B.h_v_scales, (size_t) pos * srow, cudaMemcpyHostToDevice), "restore v_scales");
+    }
+}
+
 void Qwen4::on_reset() {
+    if (hostkv_on()) hk_clear_all();
 #if !defined(STRATA_GPU_METAL)
     ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
 #endif
@@ -4508,6 +4671,7 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
     cover(first + n);
+    if (hostkv_on()) hk_clear_all();   // rows older than the ring change under the cache
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "load rows kv_stream");
     prefetched_il_ = -1;
