@@ -3250,6 +3250,11 @@ void Engine::demote_kv(bool force) {
     // mind_card_vram() leaves its first call of a run alone (nothing is recorded before the first request): this is a
     // request's, and the VRAM the cut gave back is for the expert cache
     if (minds_ == 0) minds_ = 1;
+    // The poll limiter lets a poll through when the KV step grew or its interval has passed, and a cut makes the step smaller: a cut
+    // that follows a poll within the interval (the forced cut of cover() comes straight after the one that found the card full)
+    // would give the VRAM back to nobody.  The cut changes the card's free VRAM by gigabytes: poll now.
+    if (freed)
+        for (Engine* e = this; e; e = e->next_.get()) e->vram_limiter_.reset();
     if (freed) mind_vram();
     std::fprintf(stderr, "strata-poly: the attention cache is cut to its %d-row ring and the block cache at %lld tokens "
                          "(%.0f ms): %.2f GiB given back, the expert cache %d -> %d experts\n",
