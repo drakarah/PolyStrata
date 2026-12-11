@@ -307,6 +307,11 @@ if(STRATA_METAL_POLY)
   add_executable(poly_basinkv_parity poly_tests/basinkv_parity.cpp ${S}/poly/basinkv.cpp)
   target_include_directories(poly_basinkv_parity PRIVATE ${S}/poly)
   target_link_libraries(poly_basinkv_parity PRIVATE strata_poly_metal_kernels)
+  add_executable(basinkv_paged_test poly_tests/basinkv_paged_test.cpp ${S}/poly/basinkv.cpp)
+  target_include_directories(basinkv_paged_test PRIVATE ${S}/poly)
+  target_link_libraries(basinkv_paged_test PRIVATE strata_poly_metal_kernels)
+  add_executable(poly_basinkv_host_test ${S}/poly/basinkv_host_test.cpp ${S}/poly/basinkv.cpp)
+  target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
   if(BUILD_TESTING)
     add_test(NAME poly_norm_q8_metal_test COMMAND poly_norm_q8_metal_test)
     set_tests_properties(poly_norm_q8_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
@@ -314,6 +319,10 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_dflash2_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
     add_test(NAME poly_basinkv_parity COMMAND poly_basinkv_parity)
     set_tests_properties(poly_basinkv_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
+    add_test(NAME basinkv_paged_test COMMAND basinkv_paged_test)
+    set_tests_properties(basinkv_paged_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 300
+                         SKIP_RETURN_CODE 77)
+    add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
   endif()
 endif()
 
@@ -345,6 +354,11 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_quantized_parity_iq3s_k1 PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
       ENVIRONMENT "STRATA_METAL_IQ3S_K1=1")
+    # the Apple9 (M1-M4) k1 prefill path poly_mul_k1_nr, forced on any GPU so an M5 run covers it too
+    add_test(NAME poly_quantized_parity_k1_nr COMMAND poly_quantized_parity)
+    set_tests_properties(poly_quantized_parity_k1_nr PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_K1=1")
     add_test(NAME poly_quantized_parity_m5_decode COMMAND poly_quantized_parity)
     set_tests_properties(poly_quantized_parity_m5_decode PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
@@ -509,6 +523,25 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
     --check-batch 2 --batch-mtp)
   set_tests_properties(poly_tiny_qwen4_batch_mtp PROPERTIES LABELS "metal;gpu;poly;synthetic"
     RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_qwen4exp)
+  add_test(NAME poly_tiny_qwen4_ple_mode COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/ple_mode_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf)
+  set_tests_properties(poly_tiny_qwen4_ple_mode PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 300 FIXTURES_REQUIRED tiny_qwen4exp)
+  add_test(NAME poly_tiny_qwen4_draft_vocab COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/draft_vocab_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf)
+  set_tests_properties(poly_tiny_qwen4_draft_vocab PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 300 FIXTURES_REQUIRED tiny_qwen4exp)
+  foreach(mode no-draft window)
+    set(extra --no-draft)
+    if(mode STREQUAL "window")
+      set(extra --window 2)
+    endif()
+    add_test(NAME poly_tiny_qwen4_bell_direct_${mode} COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/bell_direct_test.py $<TARGET_FILE:strata-poly>
+      ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf ${extra})
+    set_tests_properties(poly_tiny_qwen4_bell_direct_${mode} PROPERTIES LABELS "metal;gpu;poly;synthetic"
+      RESOURCE_LOCK metal_gpu TIMEOUT 300 FIXTURES_REQUIRED tiny_qwen4exp)
+  endforeach()
   add_test(NAME poly_tiny_qwen4_q8_batch_mtp COMMAND strata-poly --model ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf
     --tokens 1,2,3,4,5,6,7,8,9,10,11 --max-new 8 --max-context 128 --prompt-batch 32 --threads 2 --window 2 --batch 2
     --check-batch 2 --batch-mtp --kv q8_0)
@@ -519,6 +552,11 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
     ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf --window 2 --batch 2 --batch-mtp)
   set_tests_properties(poly_tiny_qwen4_serve_batch_mtp PROPERTIES LABELS "metal;gpu;poly;synthetic"
     RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_qwen4exp)
+  add_test(NAME poly_tiny_qwen_batch_bstop COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/batch_bstop_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf --no-draft)
+  set_tests_properties(poly_tiny_qwen_batch_bstop PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 300 FIXTURES_REQUIRED tiny_qwen35moe)
   add_test(NAME poly_tiny_qwen_batch_shared_prefix COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/batch_prefix_test.py
     $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf --no-draft --kv fp16)
@@ -539,6 +577,11 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   add_test(NAME poly_basinkv_batch_qsa COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/basinkv_batch_qsa_test.py $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(poly_basinkv_batch_qsa PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 300 FIXTURES_REQUIRED tiny_qwen35moe)
+  # --basinkv-pool-mib / --basinkv-paged: paged answers == static ones, --batch, served BGEN and pool exhaustion
+  add_test(NAME poly_basinkv_paged_e2e COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/basinkv_paged_e2e_test.py $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(poly_basinkv_paged_e2e PROPERTIES LABELS "metal;gpu;poly;synthetic"
     RESOURCE_LOCK metal_gpu TIMEOUT 300 FIXTURES_REQUIRED tiny_qwen35moe)
 endif()
 

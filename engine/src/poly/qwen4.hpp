@@ -26,6 +26,7 @@
 #include <memory>
 #include <thread>
 #include <deque>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -73,6 +74,7 @@ protected:
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
+    bool can_direct_bell(int n) const override;
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
@@ -126,13 +128,25 @@ protected:
     int streams() const override { return hc_; }
     void reset_call() override;
     void begin_step(const int32_t* tokens, int n) override;
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
+    bool pick_guess(Likeliest* out) override;   // --draft-vocab-file: the curated rows' result mapped back to its token
+    void draft_head_indexed(int m, float* logits);   // m rows of xn_ through output_'s curated rows (mtp_dvocab_)
+#else
     bool pick_guess(Likeliest* out) override;   // the 2-bit draft head (STRATA_QWEN4_DRAFT_HEAD2=1); not on Metal
     void prepare_lm_head() override;            // opt-in STRATA_POLY_LM_HEAD_SM120=1 bit-plane LM head
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
     void on_copy_seq(int from, int to) override;
+    bool supports_cow_prefix() const override;
+    uint64_t capture_cow_prefix(int64_t len) override;
+    bool prepare_save_rows(int64_t end) override;
+    std::vector<int32_t> take_lost_blocks() override;
+    bool mount_cow_prefix(uint64_t id, int64_t len) override;
+    bool has_cow_prefix(uint64_t id) const override;
+    size_t cow_prefix_bytes(uint64_t id) const override;
+    void release_cow_prefix(uint64_t id) override;
+    void reserve_cold(const int* seqs, const int* tokens, int n) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     int next_layer(int il) override;
@@ -602,6 +616,21 @@ private:
     void* h_qsa_vs_ = nullptr;
 
     // Opt-in BasinKV per-sequence sparse KV-cache offload & lookahead prefetch (--basinkv)
+    std::shared_ptr<BasinKvBlockStore> basin_store_;   ///< --basinkv-pool-mib: the shared cold-block pool, else null
+    // --basinkv-pool-mib + --basinkv-qsa: the trunk QSA pooled block keys of each CoW prefix snapshot, which live
+    // outside BasinKV (S.idx_pool), keyed by the store's snapshot id
+    struct QsaCowLayer {
+        size_t slot = 0;           ///< index into slots_
+        int idx_block = 0;
+        std::vector<uint8_t> keys; ///< blocks [0, prefix_len / idx_block) of S.idx_pool
+    };
+    struct QsaCowSnapshot {
+        int64_t prefix_len = 0;
+        std::vector<QsaCowLayer> layers;
+        size_t bytes = 0;
+    };
+    std::unordered_map<uint64_t, QsaCowSnapshot> qsa_cow_snaps_;
+    void prune_qsa_cow_orphans();   ///< drops the keys of snapshots the store no longer has
     std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
     BasinKvPool* basinkv_of(int seq) const noexcept {
         return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;

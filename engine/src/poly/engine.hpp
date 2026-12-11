@@ -23,6 +23,7 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -183,9 +184,12 @@ struct Options {
     float basinkv_beta = 0.10f;   ///< BasinKV SphereIndex subspace radius weight beta >= 0 (--basinkv-beta)
     bool basinkv_qsa = false;     ///< BasinKV block selection from the model's own QSA indexer instead of Quest/Sphere
                                   ///< (--basinkv-qsa, qwen4exp); keeps the learned indexer resident and scores blocks with it
-    bool ple_direct = false;      ///< --ple-direct (opt-in): a qwen4exp PLE n-gram table read row by row from
+    int64_t basinkv_pool_mib = 0; ///< BasinKV paged shared cold-block pool: 0 = off (static per-sequence cold tier),
+                                  ///< -1 = auto, > 0 = MiB cap (--basinkv-pool-mib, --basinkv-paged = auto). Metal only.
+    int ple_direct = 0;           ///< 1 = --ple-direct (opt-in): a qwen4exp PLE n-gram table read row by row from
                                   ///< disk through the Direct row reader (the Flash Next engine's own, F_NOCACHE
-                                  ///< on macOS); by default the table is mapped on host, as before
+                                  ///< on macOS); 0 (default, --ple-mmap) = the table is mapped on host, as before;
+                                  ///< -1 = auto (STRATA_PLE_DIRECT=auto): direct when host RAM < table + 8 GiB
     std::string ple_gguf;         ///< --ple-gguf PATH (opt-in, qwen4exp): take per_layer_token_embd.weight from this
                                   ///< GGUF instead of the model's shards (format and width read from the file)
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
@@ -450,6 +454,8 @@ public:
     }
     int n_embd() const { return n_embd_; }
     int max_context() const { return opt_.max_context; }
+    /// --basinkv-pool-mib / --basinkv-paged: the BasinKV cold blocks come from one pool shared by all sequences.
+    bool basinkv_paged() const { return opt_.basinkv && opt_.basinkv_pool_mib != 0; }
     int threads() const { return workers_ ? workers_->threads() : 0; }
     /// fn(0..n-1) on the CPU threads, returning when all are done (Workers::run()); fn must not throw.
     void on_threads(int n, const std::function<void(int)>& fn) {
@@ -700,6 +706,9 @@ public:
     /// Runtime host RAM floor enforcement: updates minimum free host RAM target (recursively across split cards)
     /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).
     void set_host_min_free_bytes(uint64_t bytes);
+    /// Metal: a warning on stderr when --ram-experts-mib -1 maps more cold experts than tight unified memory holds
+    /// beside the host RAM floor.  Only a warning; nothing changes.
+    void warn_host_ram_config() const;
     void note_host_ram_ok();
     size_t shrink_host_ram(size_t target_bytes = SIZE_MAX);
     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
@@ -744,6 +753,34 @@ public:
     /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
     /// allowing bell_on() and picks_like_alone() when --cache-bias > 0.
     virtual bool card_cache_bias() const { return false; }
+    /// Opt-in paged BasinKV (--basinkv-pool-mib): copy-on-write prefix snapshots of the bound sequence's
+    /// attention rows. A snapshot holds block references in the model's shared cold-block pool, not row bytes.
+    /// Defaults: unsupported, every call a no-op.
+    virtual bool supports_cow_prefix() const { return false; }
+    /// Snapshot rows [0, len) of the bound sequence; 0 when unsupported.
+    virtual uint64_t capture_cow_prefix(int64_t len) { (void) len; return 0; }
+    /// Replace the bound sequence's rows with snapshot `id` cut to `len` rows; false when the snapshot is gone.
+    virtual bool mount_cow_prefix(uint64_t id, int64_t len) { (void) id; (void) len; return false; }
+    virtual bool has_cow_prefix(uint64_t id) const { (void) id; return false; }
+    virtual size_t cow_prefix_bytes(uint64_t id) const { (void) id; return 0; }
+    virtual void release_cow_prefix(uint64_t id) { (void) id; }
+    /// After a failed step()/keep_step()/window()/keep() whose sequences are about to be reset: forget the step's
+    /// rows that keep_step() would settle (step_seqs_, step_rows_, step_snap_idx_) and the window keep() would settle
+    /// (win_), on every card. Nothing else; the caller resets those sequences next.
+    void abandon_pending();
+    /// Opt-in paged BasinKV: the sequences whose cold blocks were lost and not yet reported (no sync). Default none.
+    virtual std::vector<int32_t> take_lost_blocks() { return {}; }
+    /// take_lost_blocks() of this card and every card after it, each sequence once.
+    std::vector<int32_t> take_lost_all() {
+        std::vector<int32_t> out = take_lost_blocks();
+        if (next_)
+            for (int32_t q : next_->take_lost_all())
+                if (std::find(out.begin(), out.end(), q) == out.end()) out.push_back(q);
+        return out;
+    }
+    /// Opt-in paged BasinKV: promise the blocks that saving rows [0, end) of the bound sequence may take (a pad
+    /// of the MTP layer, a tail flush); false when the pool cannot give them. Default: nothing to promise.
+    virtual bool prepare_save_rows(int64_t end) { (void) end; return true; }
 
 protected:
     /// Verifies that the caller's translation unit agrees with engine.cpp on Options/Engine sizes and key offsets.
@@ -842,10 +879,22 @@ protected:
     virtual void read_begins(const int32_t* tokens, int n) { (void) tokens; (void) n; }
     /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
     virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
+    /// Promise the paged cold pool the blocks that appending tokens[i] tokens to seqs[i] may take, before any
+    /// state changes; throws KvFull (rows preserved) when they cannot be had. No-op without a paged pool.
+    virtual void reserve_cold(const int* seqs, const int* tokens, int n) { (void) seqs; (void) tokens; (void) n; }
+    /// The position of sequence `s` (the bound one's is pos_).
+    int64_t seq_pos(int s) const { return s == bound_ ? pos_ : seqs_[(size_t) s].pos; }
+    /// reserve_cold() on this card and every card after it.
+    void reserve_cold_all(const int* seqs, const int* tokens, int n) {
+        reserve_cold(seqs, tokens, n);
+        if (next_) next_->reserve_cold_all(seqs, tokens, n);
+    }
     /// Optional architecture lifecycle hooks (no-op by default; used by opt-in BasinKV).
     virtual void on_keep_truncate(int64_t new_pos, int kept, int win) { (void) new_pos, (void) kept, (void) win; }
     virtual void on_after_keep(int64_t new_pos) { (void) new_pos; }
     virtual bool can_record(int n) const { (void) n; return true; }
+    /// Whether a call of n rows may take metal_bell_direct() (no BasinKV, KV ring or image rows there).
+    virtual bool can_direct_bell(int n) const { (void) n; return false; }
     virtual void on_before_capture() {}
     virtual void on_end_capture() {}
     virtual void on_graph_launch() {}
@@ -853,6 +902,8 @@ protected:
     virtual void on_loaded() {}
     /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable).
     size_t host_ram_available() const;
+    /// Total physical host RAM in bytes (0 if unavailable).
+    uint64_t host_ram_total() const;
     /// Estimated bytes of cold routed experts still to be faulted into RAM after load() (summed across split cards).
     size_t pending_cold_expert_ram_bytes() const;
     /// A layer from its input to its router's copy (a layer without routed experts: to its end).
@@ -1407,6 +1458,8 @@ protected:
     /// VRAM in every attention cache for the rows below `end`, before a call writes them.
     void cover(int64_t end);
     void cover_rows(int64_t end);   // cover() without --kv-block-stage-above's fall-back
+    /// cover() for rows whose cold blocks are not written here (copy_seq(), a CoW mount): no paged BasinKV promise.
+    void cover_pages(int64_t end);
 
     // VRAM mapped onto addresses reserved for the most it can be, a piece at a time (CUDA's virtual memory
     // management): it grows and shrinks at its end and keeps its address, which recorded launches hold.
@@ -1715,6 +1768,7 @@ protected:
     size_t step_bytes_ = 0;         ///< what cudaMemGetInfo() lost to them before the first drop (for the log)
     size_t step_made_ = 0, step_dropped_ = 0, step_unrecorded_ = 0, step_logged_ = 0;
     bool in_step_ = false;          ///< inside step(): record() keeps this step's step recordings
+    bool map_only_ = false;   ///< cover() maps rows ahead of any write (start-up): no paged BasinKV promise
     bool in_step_guesses_ = false;  ///< inside step() with at least one active speculative guess (guesses[i] >= 0); disables --consensus-bias
     /// record()'s recordings: the call (rec_call_) that made each one.  drop_recordings() keeps that call's.
     std::map<void*, uint64_t> rec_made_;
@@ -2056,6 +2110,13 @@ protected:
     int metal_bell_chunk_size() const;
     bool metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool defer_cur = false);
     void metal_bell_serve_range(int start_slot, int end_slot);
+    /// STRATA_METAL_BELL_DIRECT=1 (opt-in): a call that is not recorded whole (--no-graphs, its first tokens) with
+    /// the doorbell and --defer-rank: its MoE layers go to the card in chunks of metal_bell_chunk_size() through the
+    /// slots, as a recorded pass's, and not one submit and wait a layer.  False with nothing queued where it does
+    /// not apply.  head(il) and tail(il) run a layer's head and tail, last() after the last layer.
+    bool metal_bell_direct(int n, const std::function<void(Layer&, int)>& head,
+                           const std::function<void(Layer&, int)>& tail, const std::function<void()>& last);
+    bool direct_bell_pass_ = false;               ///< metal_bell_direct() is encoding: moe_router() leaves the host copy
 #endif
     uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
     uint8_t* h_stage_[2] = {};                    ///< pinned; filled in turn
@@ -2253,6 +2314,7 @@ protected:
     };
     std::vector<PoolSize> pool_sizes_;
     std::vector<uint8_t> pool_size_of_;   ///< per layer: its experts' place in pool_sizes_
+    bool ram_experts_all_asked_ = false;  ///< --ram-experts-mib -1 given, not settled by the automatic pool
     size_t pool_bytes_ = 0;               ///< of Options::ram_experts_mib, what the slots take; kept_ has the rest
     bool pool_uncached_ = false;          ///< cgroup limit or opt-in --pool-uncached: read_file() bypasses OS file cache
     uint8_t* pool_at(size_t v) const;

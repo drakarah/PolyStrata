@@ -3037,6 +3037,14 @@ void Engine::hold(int s) {
     take_bound(s);
 }
 
+void Engine::abandon_pending() {
+    step_seqs_.clear();
+    step_rows_.clear();
+    step_snap_idx_.clear();
+    win_ = 0;
+    if (next_) next_->abandon_pending();
+}
+
 void Engine::bind(int s) {
     if (s < 0 || s >= (int) seqs_.size()) throw std::logic_error("bind: no such sequence");
     if (win_ > 0) throw std::logic_error("bind: a window's tokens are not kept yet");
@@ -3046,6 +3054,16 @@ void Engine::bind(int s) {
 
 // The buffers of the two sequences were asked for in the same order with the same sizes.  Of a growing one the rows
 // before the position are copied, of another one all of it.
+namespace {
+// cover() with no paged BasinKV promise: it maps pages for rows no write takes cold blocks for
+struct MapOnly {
+    bool& on;
+    bool was;
+    explicit MapOnly(bool& f) : on(f), was(f) { on = true; }
+    ~MapOnly() { on = was; }
+};
+}  // namespace
+
 void Engine::copy_seq(int from, int to) {
     if (from < 0 || from >= sequences() || to < 0 || to >= sequences()) throw std::logic_error("copy_seq: no such sequence");
     if (win_ > 0) throw std::logic_error("copy_seq: a window's tokens are not kept yet");
@@ -3069,7 +3087,7 @@ void Engine::copy_seq(int from, int to) {
         const float* state = state_;
         const std::vector<Image> images = images_;
         hold(to);
-        if (pos > 0) cover(pos);
+        if (pos > 0) cover_pages(pos);   // paged BasinKV: copy_from() shares the cold blocks
         for (size_t i = 0; i < bufs_.size(); ++i) {
             const Buf& b = src[i];
             const size_t bytes = b.per ? (size_t) ((pos + b.per - 1) / b.per) * b.bytes : b.bytes;
@@ -3096,6 +3114,11 @@ void Engine::copy_seq(int from, int to) {
 // on.  The expert cache gives it up (shrink_cache()), as if the rows had been there when it was filled: the
 // reserve stays for what is recorded later.  A quarter of the reserve stays free whatever else took VRAM since
 // (mind_vram()).
+void Engine::cover_pages(int64_t end) {
+    const MapOnly pages(map_only_);
+    cover(end);
+}
+
 // --kv-block-stage-above reads a prompt with the whole attention cache in VRAM.  Where the card cannot map more of it, the cache is
 // cut here (the rows read so far go to the pinned RAM) and the rest of the prompt is read through the ring and the block cache:
 // slower, but a prompt as long as the pinned RAM holds is read.  A call starts here, so every row before pos_ is complete.
@@ -3112,6 +3135,12 @@ void Engine::cover(int64_t end) {
 }
 
 void Engine::cover_rows(int64_t end) {
+    if (opt_.basinkv_pool_mib != 0 && !in_step_ && !map_only_ && end > pos_ && bound_ >= 0) {
+        // Paged BasinKV: prefill, solo decode and row loads promise their cold blocks before writing any.
+        const int seq = bound_;
+        const int tokens = (int) std::min<int64_t>(end - pos_, INT32_MAX);
+        reserve_cold_all(&seq, &tokens, 1);
+    }
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced && opt_.kv_grow) {
         metal_cover(end);
@@ -3837,6 +3866,18 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (o.basinkv_qsa && !qwen4)
             throw std::runtime_error("--basinkv-qsa is supported only for Qwen4 (qwen4exp) models; this is a '" +
                                      name + "' model");
+        if (o.basinkv_pool_mib < -1)
+            throw std::runtime_error("--basinkv-pool-mib must be 0, off, auto or a positive number of MiB");
+        if (o.basinkv_pool_mib != 0) {
+#if !defined(STRATA_GPU_METAL)
+            throw std::runtime_error("--basinkv-pool-mib / --basinkv-paged (the paged shared BasinKV cold pool) is "
+                                     "currently supported only on Metal");
+#endif
+            if (inkling)
+                throw std::runtime_error("--basinkv-pool-mib / --basinkv-paged is not supported on Inkling 2");
+        }
+    } else if (o.basinkv_pool_mib != 0) {
+        throw std::runtime_error("--basinkv-pool-mib/--basinkv-paged requires --basinkv");
     } else if (o.basinkv_qsa) {
         throw std::runtime_error("--basinkv-qsa requires --basinkv");
     } else if (o.basinkv_hot_quant != "fp16") {
@@ -6948,6 +6989,7 @@ void Engine::load(const Options& o) {
                     park_bound();
                     take_bound(s);
                 }
+                const MapOnly pages(map_only_);   // the whole context's pages, not rows written
                 cover(opt_.max_context);
             }
         }
@@ -6988,6 +7030,7 @@ void Engine::load(const Options& o) {
         for (int pct : {70, 75, 80, 85, 90, 93, 95, 96, 97, 98, 99})
             std::fprintf(stderr, "strata-poly: STRATA_COVER_DUMP: %d%% of the use outside VRAM in %zu MiB, of %zu MiB "
                                  "outside\n", pct, covering(pct) >> 20, outside_bytes_ >> 20);
+    ram_experts_all_asked_ = opt_.ram_experts_mib == -1;   // asked for, not settled below
     if (opt_.ram_experts_mib < -1) {
         const size_t kRamHeadroom = prefill_fast_enabled() ? (size_t(2) << 30) : (size_t(4) << 30);
         size_t avail = ram_available();
@@ -8265,6 +8308,25 @@ size_t Engine::cached_file_bytes() const {
 
 size_t Engine::host_ram_available() const { return ram_available(); }
 
+uint64_t Engine::host_ram_total() const { return strata::platform::total_physical_memory(); }
+
+void Engine::warn_host_ram_config() const {
+#if defined(STRATA_GPU_METAL)
+    if (!ram_experts_all_asked_ || all_cached() || outside_bytes_ == 0) return;
+    const uint64_t total_ram = metal_host_total_bytes();
+    const auto avail = metal_host_available();
+    const uint64_t need = strata::core::saturating_add_u64(uint64_t(outside_bytes_), host_min_free_bytes_);
+    const bool tight_total = total_ram > 0 && total_ram <= (uint64_t(32) << 30) && need > total_ram / 2;
+    const bool tight_avail = avail && need > *avail;
+    if (tight_total || tight_avail)
+        std::fprintf(stderr,
+                     "strata-poly: warning: --ram-experts-mib -1 maps %.1f GiB of cold experts outside VRAM beside a "
+                     "%llu MiB host RAM floor; on tight unified memory this can swap (leave out --ram-experts-mib "
+                     "for the bounded automatic pool)\n",
+                     (double) outside_bytes_ / double(1 << 30), (unsigned long long) (host_min_free_bytes_ >> 20));
+#endif
+}
+
 size_t Engine::pending_cold_expert_ram_bytes() const {
     size_t pending = 0;
     if (!all_cached() && mirror_of_.empty()) {
@@ -8911,7 +8973,7 @@ void Engine::moe_router(const Layer& L, int n) {
 #endif
     router_scores(L, n);
 #if defined(STRATA_GPU_METAL)
-    if (whole_rec_ && bell_) return;
+    if ((whole_rec_ || direct_bell_pass_) && bell_) return;
 #endif
     if (!ahead && !router_rows_to_host(n)) return;
     copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
@@ -11188,6 +11250,83 @@ int Engine::metal_bell_chunk_size() const {
     if (end == v || *end != '\0' || parsed < 0) return def_chunk;
     if (parsed == 0) return 0;
     return (int) std::clamp<long long>(parsed, 1, 64);
+}
+
+bool Engine::metal_bell_direct(int n, const std::function<void(Layer&, int)>& head,
+                               const std::function<void(Layer&, int)>& tail, const std::function<void()>& last) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_BELL_DIRECT");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (!on || !bell_ || !bell_defer_ || next_ || !can_direct_bell(n)) return false;
+    int n_bell_layers = 0;
+    for (int il = lo_; il < hi_; il = next_layer(il)) {
+        const Layer& L = layers_[(size_t) il];
+        if (!L.fixed || (L.moe && (!picks_like_alone(L) || batched(L, n)))) return false;
+        if (L.moe) ++n_bell_layers;
+    }
+    if (n_bell_layers == 0 || n_bell_layers > metal_bell_slots_) return false;
+    struct Pass {
+        Engine& e;
+        ~Pass() { e.direct_bell_pass_ = false; }   // (a throw leaves the slots to the caller's bell_unwind())
+    } pass{*this};
+    static bool told = false;
+    if (!std::exchange(told, true))
+        std::fprintf(stderr, "strata-poly: STRATA_METAL_BELL_DIRECT=1: unrecorded calls ring the doorbell in chunks\n");
+    direct_bell_pass_ = true;
+    metal_bell_base_ = metal_bell::begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
+    metal_bell_active_slots_ = n_bell_layers;
+    const int cfg = metal_bell_chunk_size();
+    const int chunk = cfg > 0 ? cfg : n_bell_layers;
+    int il = lo_, slot = 0, prev_il = -1, prev_pass = 0;
+    // a chunk's layers from il on, submitted; the slots it rang
+    const auto encode = [&]() -> std::pair<int, int> {
+        const int s0 = slot;
+        for (int moe_done = 0; il < hi_;) {
+            Layer& L = layers_[(size_t) il];
+            head(L, il);
+            if (!L.moe) {
+                il = next_layer(il);
+                continue;
+            }
+            const int cur = slot++;
+            const bool defer_cur = can_defer_step(il);
+            if (!metal_bell_ring_layer(L, il, n, cur, defer_cur))
+                throw std::logic_error("metal doorbell: direct layer routing failed");
+            metal_bell_slot_ = cur;
+            metal_bell_prev_slot_ = cur > 0 ? cur - 1 : -1;
+            moe_shared(L, il, n);
+            moe_card(L, il, n, true, prev_il, prev_pass, defer_cur);
+            metal_bell_slot_ = -1;
+            metal_bell_prev_slot_ = -1;
+            prev_il = il;
+            prev_pass = current_pass();
+            tail(L, il);
+            il = next_layer(il);
+            if (++moe_done >= chunk && slot < n_bell_layers) break;
+        }
+        if (il >= hi_) last();
+        bell_pending_ = true;
+        ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "metal bell direct chunk submit");
+        return {s0, slot};
+    };
+    // as the recorded chunks: the host answers chunk c's slots while the card runs chunk c + 1
+    std::pair<int, int> cur = encode();
+    while (cur.second < n_bell_layers) {
+        if (cur.second - cur.first >= 2) {
+            metal_bell_serve_range(cur.first, cur.second - 1);
+            const std::pair<int, int> next = encode();
+            metal_bell_serve_range(cur.second - 1, cur.second);
+            cur = next;
+        } else {
+            metal_bell_serve_range(cur.first, cur.second);
+            cur = encode();
+        }
+    }
+    metal_bell_serve_range(cur.first, cur.second);
+    metal_bell_active_slots_ = 0;
+    bell_pending_ = false;
+    return true;
 }
 #endif
 
@@ -15361,6 +15500,12 @@ void Engine::run(const int32_t* tokens, int n) {
 #endif
         return;
     }
+#if defined(STRATA_GPU_METAL)
+    if (card && !prompt_scratch_ &&
+        metal_bell_direct(n, [&](Layer& L, int il) { layer_head(L, il, n); },
+                          [&](Layer& L, int il) { layer_tail(L, il, n); }, [] {}))
+        return;
+#endif
     DeferState pending;
     struct DeferGuard {
         Engine& e;
@@ -15632,6 +15777,12 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     }
     on_before_step(seqs, n);
+    if (opt_.basinkv_pool_mib != 0) {
+        // Paged BasinKV: promise the cold blocks this step may take, before any state changes (KvFull otherwise).
+        std::vector<int> toks((size_t) n);
+        for (int i = 0; i < n; ++i) toks[(size_t) i] = guesses && guesses[i] >= 0 ? 2 : 1;
+        reserve_cold_all(seqs, toks.data(), n);
+    }
     // Only mark speculative-guess mode when at least one sequence actually carries a draft token.
     // Preserves Contract S1 for downstream consensus routing (which skips draft-polluted steps via !in_step_guesses_).
     in_step_guesses_ = any_guess;
@@ -16194,6 +16345,21 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         if (bell_) bell_serve();
 #endif
     }
+    bool direct_bell = false;
+#if defined(STRATA_GPU_METAL)
+    if (!whole && card && batch_heads() && !tail_by_rows()) {
+        direct_bell = metal_bell_direct(
+            R,
+            [&](Layer& L, int il) {
+                rows_of_ = rows.data();
+                n_rows_of_ = R;
+                layer_head(L, il, R);
+                rows_of_ = nullptr;
+            },
+            [&](Layer& L, int il) { layer_tail(L, il, R); }, [&] { logits_rows(0, R); });
+        if (direct_bell) out_done[0] = out_done[1] = true;
+    }
+#endif
     // With experts on the CPU, the rows go through the layers in two halves, a sequence's rows in one, as a window's
     // tokens do (run()): this thread routes a half and computes its CPU experts, and meanwhile the thread that hands
     // the card its cached experts hands it first the other half's sum, the rest of its layer and the next layer up to
@@ -16210,7 +16376,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     while (mid < R && mid > 0 && rseq[(size_t) mid] == rseq[(size_t) mid - 1]) ++mid;
     // (not where the tails take the rows: a half's tail is recorded by its place in the buffers, not by sequence;
     //  nor when --consensus-bias is active on real decode rows, so all R rows share one C_forced set as on GPU)
-    const bool can_halve = !whole && !defer_call && halves_mode != 0 && !card && batch_heads() && !tail_by_rows() &&
+    const bool can_halve = !whole && !direct_bell && !defer_call && halves_mode != 0 && !card && batch_heads() && !tail_by_rows() &&
                            !all_cached() && !(opt_.consensus_bias > 0.f && !in_step_guesses_) && mid > 0 && mid < R && !batched(layers_[(size_t) first_moe_layer()], R);
     const bool timed_step_way = can_halve && halves_mode < 0 && R >= 2 && R < 4 && !next_;
     const bool prev_recorded = std::exchange(recorded_, false);
@@ -16338,7 +16504,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         }
     } step_defer_guard{*this, step_pending};
     int step_prev_il = -1, step_prev_pass = 0;
-    for (int il = lo_; il < hi_ && !halved && !whole; il = next_layer(il)) {
+    for (int il = lo_; il < hi_ && !halved && !whole && !direct_bell; il = next_layer(il)) {
         Layer& L = layers_[(size_t) il];
         if (batch_heads()) {
             const int64_t keep = pos_;
@@ -16698,6 +16864,15 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
         if (e->two_scratch_ && e->prompt_scratch_) e->use_scratch(false);
     }
     const int home = bound_;
+    struct RestoreBound {   // a throw leaves the sequence that was bound bound again
+        Engine& e;
+        int home;
+        ~RestoreBound() {
+            if (e.bound_ != home) {
+                try { e.hold(home); } catch (...) {}
+            }
+        }
+    } restore_bound{*this, home};
     const size_t dh = (size_t) draft_h_floats();
     const int max_spec = (rec_n_ > 0 && step_snap_slots_ > 0) ? step_snap_slots_ : n;
     // a sequence with no room for its token and a guess after it gets no guess
