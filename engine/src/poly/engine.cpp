@@ -3791,8 +3791,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
         throw std::runtime_error("--kv-block-cache is supported on CUDA and HIP builds only in v1");
 #endif
-        if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4)
-            throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0 or nvfp4 in v1");
+        if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4)
+            throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0 or nvfp4 in v1");
     }
 #if defined(STRATA_GPU_METAL)
     // --kv-resident host-PCIe cache streaming is for discrete GPUs (UMA shares host/GPU memory)

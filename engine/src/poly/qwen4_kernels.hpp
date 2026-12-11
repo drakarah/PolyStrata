@@ -460,7 +460,11 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
 struct Q4HkPlane {
     uint8_t* dev = nullptr;
     const uint8_t* host = nullptr;
-    int row_bytes = 0;
+    int row_bytes = 0;        ///< a row of the VRAM array (the pinned mirror's too, unless `conv`)
+    /// 0: the mirror's row is copied.  1 / 2: the mirror holds Q4_0 rows (`host_row_bytes`) and the VRAM array the Q8_0 codes / scales
+    /// of the same rows, converted as dequant_q4_to_q8() does (codes = nibble - 8, scale copied): a Q4_0 cache's ring is Q8_0.
+    int conv = 0;
+    int host_row_bytes = 0;
 };
 
 /// One attention layer's cache: 32-way sets of 4-cell blocks, an entry being (age << 32) | (block + 1), 0 = empty.  The VRAM
@@ -471,6 +475,12 @@ struct Q4HkLayer {
     Q4HkPlane plane[4];
     int n_planes = 0;
 };
+
+/// A recorded Q4_0 step: the `rows` Q4_0 rows of K and V in `stage_k` / `stage_v` (row i is the cell *at + i, or pos + i) go to the pinned
+/// Q4_0 mirror at their cell and, as Q8_0, into the ring at cell % ring.  `kvw` = n_kv * head_dim.
+void q4_hk_q4_store(const block_q4_0* stage_k, const block_q4_0* stage_v, const long long* at, long long pos, int rows, int ring,
+                    int kvw, int8_t* k_codes, uint16_t* k_scales, int8_t* v_codes, uint16_t* v_scales, uint8_t* h_k_q4,
+                    uint8_t* h_v_q4, void* stream);
 
 /// Scratch the layers share (one stream): `mark` has an int per block of the context (zero between calls); `miss_blk` and
 /// `miss_slot` hold `miss_cap` ints; `counters` holds 16 ints, all zero before q4_hk_reset_counters(): see qwen4_hostkv.cu.

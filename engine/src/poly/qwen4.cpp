@@ -1257,7 +1257,7 @@ void Qwen4::alloc_caches() {
                     S.h_v_nvfp4 = (uint8_t*) hmalloc(full * nvfp4_row, "pinned RAM attention v_nvfp4", hk_live);
                 }
             } else if (opt_.kv_format == KvFmt::kQ4_0) {
-                if (ring == 0) {
+                if (ring == 0 || kv_staged_) {   // (--kv-block-stage-above reads prompts with the cache whole: the plain path's Q4_0 rows)
                     S.k_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
                     S.v_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
                 }
@@ -1267,8 +1267,8 @@ void Qwen4::alloc_caches() {
                 S.v_scales = (uint16_t*) kv_alloc(scales_row, 1);
                 if (ring > 0 && !axes_) {
                     const size_t full = (size_t) opt_.max_context;
-                    S.h_k_q4 = (block_q4_0*) hmalloc(full * q4_row, "pinned RAM attention k_q4");
-                    S.h_v_q4 = (block_q4_0*) hmalloc(full * q4_row, "pinned RAM attention v_q4");
+                    S.h_k_q4 = (block_q4_0*) hmalloc(full * q4_row, "pinned RAM attention k_q4", hk_live);
+                    S.h_v_q4 = (block_q4_0*) hmalloc(full * q4_row, "pinned RAM attention v_q4", hk_live);
                 }
             } else if (opt_.kv_format == KvFmt::kQ8_0) {
                 S.k_codes = (int8_t*) kv_alloc(codes_row, 1);
@@ -1291,7 +1291,7 @@ void Qwen4::alloc_caches() {
                     S.h_vals = (uint16_t*) hmalloc(full * row, "pinned RAM attention vals", hk_live);
                 }
             }
-            if (hostkv_planned() && B.idx_block > 0 && (S.h_k_codes || S.h_keys || S.h_k_nvfp4))
+            if (hostkv_planned() && B.idx_block > 0 && (S.h_k_codes || S.h_keys || S.h_k_nvfp4 || S.h_k_q4))
                 S.hk_ent = (uint64_t*) seq_alloc((size_t) hk_cache() * sizeof(uint64_t), "host-KV block cache entries");
             if (B.idx_block > 0) {
                 S.idx_raw_ring = (float*) seq_alloc((size_t) kIdxRawRing * (size_t) idx_dim_ * sizeof(float),
@@ -5121,7 +5121,16 @@ void Qwen4::hk_planes(const CacheSlot& S, Q4HkLayer& L) const {
         L.plane[i].row_bytes = (int) row_bytes;
     };
     const size_t kv_stride = (size_t) n_kv_ * head_dim_;
-    if (opt_.kv_format == KvFmt::kQ8_0) {
+    if (opt_.kv_format == KvFmt::kQ4_0) {   // the ring is Q8_0 (as dequant_q4_to_q8 makes it), the pinned rows Q4_0
+        const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+        const size_t q4row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
+        plane(0, S.k_codes, S.h_k_q4, kv_stride);
+        plane(1, S.v_codes, S.h_v_q4, kv_stride);
+        plane(2, S.k_scales, S.h_k_q4, srow);
+        plane(3, S.v_scales, S.h_v_q4, srow);
+        for (int i = 0; i < 4; ++i) { L.plane[i].conv = i < 2 ? 1 : 2; L.plane[i].host_row_bytes = (int) q4row; }
+        L.n_planes = 4;
+    } else if (opt_.kv_format == KvFmt::kQ8_0) {
         const size_t srow = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
         plane(0, S.k_codes, S.h_k_codes, kv_stride);
         plane(1, S.v_codes, S.h_v_codes, kv_stride);
@@ -5154,7 +5163,7 @@ void Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
     if (nvfp4_kv())
         q4_qsa_attend_nvfp4(q, CS.k_nvfp4, CS.v_nvfp4, hk_ids_, qsa_sel_cap_, qsa_sel_count_, out, score_, score_floats_, head_dim_,
                             n_head_, n_kv_, m, attn_scale_, 0, st_);
-    else if (opt_.kv_format == KvFmt::kQ8_0)
+    else if (opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0)
         q4_qsa_attend(q, nullptr, nullptr, Kvq8{CS.k_codes, CS.k_scales}, Kvq8{CS.v_codes, CS.v_scales}, hk_ids_, qsa_sel_cap_,
                       qsa_sel_count_, out, score_, score_floats_, head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
     else
@@ -5172,6 +5181,13 @@ void Qwen4::store_hk(CacheSlot& S, int n) {
     const int kv_stride = n_kv_ * head_dim_;
     if (nvfp4_kv()) {
         q4_kv_store_nvfp4_at(k_, v_, S.k_nvfp4, S.v_nvfp4, n_kv_, head_dim_, at_, n, ring, st_);
+    } else if (opt_.kv_format == KvFmt::kQ4_0) {
+        // Q4_0 rows into the stage, then by one kernel: the pinned Q4_0 mirror at the cells and the ring's Q8_0 rows
+        store_q4(k_, q4_stage_k_, kv_stride, 0, n, st_);
+        store_q4(v_, q4_stage_v_, kv_stride, 0, n, st_);
+        q4_hk_q4_store(q4_stage_k_, q4_stage_v_, at_, 0, n, ring, kv_stride, S.k_codes, S.k_scales, S.v_codes, S.v_scales,
+                       (uint8_t*) S.h_k_q4, (uint8_t*) S.h_v_q4, st_);
+        return;
     } else if (opt_.kv_format == KvFmt::kQ8_0) {
         store_q8_at(k_, S.k_codes, S.k_scales, kv_stride, at_, n, ring, st_, 0);
         store_q8_at(v_, S.v_codes, S.v_scales, kv_stride, at_, n, ring, st_, 0);
@@ -5212,6 +5228,16 @@ void Qwen4::kv_layout_changed() {
 
 void Qwen4::kv_to_host(int64_t pos) {
     if (pos <= 0 || !hk_format()) return;
+    ck(cudaStreamSynchronize(cs(st_)), "kv_to_host");   // (the rows the prompt wrote on the engine's stream)
+    if (opt_.kv_format == KvFmt::kQ4_0) {   // the whole cache's Q4_0 rows (its Q8_0 rows are made from them)
+        const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
+        for (const CacheSlot& B : slots_) {
+            if (!B.k_q4 || !B.h_k_q4) continue;
+            ck(cudaMemcpy(B.h_k_q4, B.k_q4, (size_t) pos * q4_row, cudaMemcpyDeviceToHost), "kv_to_host k_q4");
+            ck(cudaMemcpy(B.h_v_q4, B.v_q4, (size_t) pos * q4_row, cudaMemcpyDeviceToHost), "kv_to_host v_q4");
+        }
+        return;
+    }
     for (const CacheSlot& B : slots_) {
         Q4HkLayer L;
         hk_planes(B, L);
@@ -5225,6 +5251,19 @@ void Qwen4::kv_to_host(int64_t pos) {
 void Qwen4::restore_whole_from_host(int64_t pos) {
     if (pos <= 0 || !hk_format()) return;
     cover(pos);
+    if (opt_.kv_format == KvFmt::kQ4_0) {   // the Q4_0 rows back, and the Q8_0 rows the attention reads made from them
+        const int kv_stride = n_kv_ * head_dim_;
+        const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
+        for (const CacheSlot& B : slots_) {
+            if (!B.k_q4 || !B.h_k_q4) continue;
+            ck(cudaMemcpy(B.k_q4, B.h_k_q4, (size_t) pos * q4_row, cudaMemcpyHostToDevice), "restore k_q4");
+            ck(cudaMemcpy(B.v_q4, B.h_v_q4, (size_t) pos * q4_row, cudaMemcpyHostToDevice), "restore v_q4");
+            dequant_q4_to_q8(B.k_q4, B.k_codes, B.k_scales, kv_stride, (int) pos, st_);
+            dequant_q4_to_q8(B.v_q4, B.v_codes, B.v_scales, kv_stride, (int) pos, st_);
+        }
+        ck(cudaStreamSynchronize(cs(st_)), "restore q4");
+        return;
+    }
     for (const CacheSlot& B : slots_) {
         Q4HkLayer L;
         hk_planes(B, L);
@@ -6459,10 +6498,13 @@ void Qwen4::sync_hot_ring(int64_t pos) {
                 const int p0 = (int) (r % ring);
                 const int m = (int) std::min<int64_t>(pos - r, ring - p0);
                 const int chunk = std::min(m, q4_stage_srows_);
-                ck(cudaMemcpy(q4_stage_k_, (const uint8_t*) B.h_k_q4 + (size_t) r * q4_row,
-                              (size_t) chunk * q4_row, cudaMemcpyHostToDevice), "sync_hot_ring k_q4");
-                ck(cudaMemcpy(q4_stage_v_, (const uint8_t*) B.h_v_q4 + (size_t) r * q4_row,
-                              (size_t) chunk * q4_row, cudaMemcpyHostToDevice), "sync_hot_ring v_q4");
+                // (on the engine's stream, in order with the dequantization of the chunk before: the stage is one buffer, and a
+                // blocking copy does not wait for a non-blocking stream.  A ring of 4,096 rows is rebuilt in two chunks whenever the
+                // position is not a multiple of it.)
+                ck(cudaMemcpyAsync(q4_stage_k_, (const uint8_t*) B.h_k_q4 + (size_t) r * q4_row,
+                                   (size_t) chunk * q4_row, cudaMemcpyHostToDevice, cs(st_)), "sync_hot_ring k_q4");
+                ck(cudaMemcpyAsync(q4_stage_v_, (const uint8_t*) B.h_v_q4 + (size_t) r * q4_row,
+                                   (size_t) chunk * q4_row, cudaMemcpyHostToDevice, cs(st_)), "sync_hot_ring v_q4");
                 dequant_q4_to_q8(q4_stage_k_, B.k_codes + (size_t) p0 * kv_stride, B.k_scales + (size_t) p0 * nb,
                                  kv_stride, chunk, st_);
                 dequant_q4_to_q8(q4_stage_v_, B.v_codes + (size_t) p0 * kv_stride, B.v_scales + (size_t) p0 * nb,

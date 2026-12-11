@@ -3686,7 +3686,7 @@ void usage() {
                  "                         the conversation grows, the expert cache having the rest until then)\n"
                  "  --kv-resident N        attention-cache cells kept resident in VRAM, streaming the rest from host\n"
                  "                         RAM (default: 0 = all of them in VRAM; with --kv-whole, fully resident)\n"
-                 "  --kv-block-cache [N]   Qwen4, --kv fp16, q8_0 or nvfp4, CUDA or HIP: keep the attention cache in pinned RAM behind a VRAM cache of\n"
+                 "  --kv-block-cache [N]   Qwen4, --kv fp16, q8_0, q4_0 or nvfp4, CUDA or HIP: keep the attention cache in pinned RAM behind a VRAM cache of\n"
                  "                         N 4-cell blocks a layer (a multiple of 32, default 4096; the ring is 4096 rows). A\n"
                  "                         prompt is read with the whole cache in VRAM and the cache is cut when it ends, so decode\n"
                  "                         leaves VRAM to the experts: the same bits as --kv q8_0. Not with --kv-resident or --basinkv\n"
@@ -4412,8 +4412,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: --kv-block-stage-above N needs --kv-block-cache\n");
             return 2;
         }
-        if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
-            std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0 or nvfp4 (the other KV formats are not supported yet)\n");
+        if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
+            std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0 or nvfp4 (the other KV formats are not supported)\n");
             return 2;
         }
         if (o.kv_block_cache < 1024 || o.kv_block_cache % 32 != 0) {

@@ -1945,7 +1945,7 @@ int main() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
                 q4_qsa_v3_override(0);
 #endif
-                for (const HkFmt& F : {HkFmt{KvFmt::kQ8_0, "q8_0"}, HkFmt{KvFmt::kFp16, "fp16"}, HkFmt{KvFmt::kNvfp4, "nvfp4"}}) {
+                for (const HkFmt& F : {HkFmt{KvFmt::kQ8_0, "q8_0"}, HkFmt{KvFmt::kFp16, "fp16"}, HkFmt{KvFmt::kNvfp4, "nvfp4"}, HkFmt{KvFmt::kQ4_0, "q4_0"}}) {
                 const std::string P = std::string("Host-KV cache (") + F.name + "): ";
                 std::vector<float> ref_prompt, ref_5, ref_12;
                 bool ref_ok = false;
@@ -2019,10 +2019,10 @@ int main() {
 
                 if (F.fmt == KvFmt::kQ8_0) {
                 // Refused combinations
-                bool q4_refused = false, nocache_stage_ok = false;
+                bool fmt_refused = false, nocache_stage_ok = false;
                 try {
-                    Engine::open(make_hk_opts(true, 100, KvFmt::kQ4_0));
-                } catch (const std::exception&) { q4_refused = true; }
+                    Engine::open(make_hk_opts(true, 100, KvFmt::kInt8));
+                } catch (const std::exception&) { fmt_refused = true; }
                 try {   // --kv-block-stage-above without a block cache is a plain run
                     Options o = make_hk_opts(false, 0, F.fmt);
                     o.kv_stage_above = 100;
@@ -2033,9 +2033,46 @@ int main() {
                 } catch (const std::exception& e) {
                     std::fprintf(stderr, "  Qwen4 --kv-block-stage-above without a cache failed: %s\n", e.what());
                 }
-                expect(q4_refused, (P + "--kv-block-cache with --kv q4_0 is refused").c_str());
+                expect(fmt_refused, (P + "--kv-block-cache with --kv int8 is refused").c_str());
                 expect(nocache_stage_ok, (P + "--kv-block-stage-above without --kv-block-cache changes nothing").c_str());
 
+                }
+
+                // A ring rebuilt at the cut in several chunks: 3,000 tokens in a 2,048-row ring leave the position off the ring's
+                // start, so the rows of the pinned cache come back in two pieces (1,096 and 952 rows) through the one Q4_0 stage
+                // buffer of a Q4_0 cache.  (Found with real weights: a 6K prompt in a 4,096-row ring gave other tokens than the
+                // resident cache because the second copy overwrote the stage before the first piece was converted.)
+                {
+                    bool chunks_ok = false;
+                    double d_chunks = -1;
+                    try {
+                        constexpr int kBigRing = 2048, kBigPrompt = 3000;
+                        std::vector<int32_t> big(kBigPrompt);
+                        for (int i = 0; i < kBigPrompt; ++i) big[(size_t) i] = (i * 7 + 3) % 64;
+                        const auto big_opts = [&](bool cache) {
+                            Options o = make_hk_opts(cache, 100, F.fmt);
+                            o.max_context = 4096;
+                            if (cache) o.kv_resident = kBigRing + 4 * (kCache + kBypass);
+                            return o;
+                        };
+                        std::vector<float> want;
+                        {
+                            auto ref = Engine::open(big_opts(false));
+                            feed(*ref, big.data(), kBigPrompt);
+                            for (int i = 0; i < 12; ++i) ref->eval(&dec[(size_t) i], 1, true);
+                            want.assign(ref->logits(), ref->logits() + ref->n_vocab());
+                        }
+                        auto eng = Engine::open(big_opts(true));
+                        feed(*eng, big.data(), kBigPrompt);
+                        eng->demote_kv();
+                        for (int i = 0; i < 12; ++i) eng->eval(&dec[(size_t) i], 1, true);
+                        d_chunks = maxdiff(eng->logits(), want);
+                        chunks_ok = eng->kv_demoted() && d_chunks <= 1e-6;
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "  Qwen4 host-KV multi-chunk ring rebuild failed: %s\n", e.what());
+                    }
+                    expect(chunks_ok, (P + "a ring rebuilt at the cut in several chunks (3,000 tokens, 2,048-row ring) gives the resident cache's logits").c_str());
+                    if (!chunks_ok) std::fprintf(stderr, "  multi-chunk ring: max |dlogit| %g\n", d_chunks);
                 }
 
                 // A conversation rewound with load_state() (no rows loaded: the new tokens overwrite the cells) must not read a block that

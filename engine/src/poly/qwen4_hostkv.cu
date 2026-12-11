@@ -157,7 +157,27 @@ __global__ void hk_insert_fill_kernel(int slots, int sets, int bypass, uint64_t*
     const size_t dr = (size_t) ring + (size_t) s_slot * 4, sr = (size_t) miss_blk[i] * 4;
     for (int p = 0; p < L.n_planes; ++p) {
         const int rb = L.plane[p].row_bytes;
-        copy_vec16(L.plane[p].dev + dr * rb, L.plane[p].host + sr * rb, (size_t) 4 * rb, threadIdx.x, blockDim.x);
+        if (L.plane[p].conv == 0) {
+            copy_vec16(L.plane[p].dev + dr * rb, L.plane[p].host + sr * rb, (size_t) 4 * rb, threadIdx.x, blockDim.x);
+            continue;
+        }
+        // Q4_0 rows (18 bytes a block: fp16 scale, 16 bytes of nibbles, element j in the low nibble of byte j, j + 16 in the high one)
+        // to the ring's Q8_0 rows: as dequant_q4_to_q8() does
+        const int hrb = L.plane[p].host_row_bytes;
+        if (L.plane[p].conv == 1) {   // codes: rb = kvw
+            for (int i = threadIdx.x; i < 4 * rb; i += blockDim.x) {
+                const int row = i / rb, el = i % rb, j = el & 31;
+                const uint8_t byte = L.plane[p].host[(sr + row) * hrb + (size_t) (el >> 5) * 18 + 2 + (j & 15)];
+                reinterpret_cast<int8_t*>(L.plane[p].dev)[(dr + row) * rb + el] = (int8_t) ((int) (j < 16 ? (byte & 0x0F) : (byte >> 4)) - 8);
+            }
+        } else {   // scales: rb = nb * 2
+            const int nb = rb / 2;
+            for (int i = threadIdx.x; i < 4 * nb; i += blockDim.x) {
+                const int row = i / nb, b = i % nb;
+                const uint8_t* blk = L.plane[p].host + (sr + row) * hrb + (size_t) b * 18;
+                reinterpret_cast<uint16_t*>(L.plane[p].dev)[(dr + row) * nb + b] = (uint16_t) (blk[0] | (blk[1] << 8));
+            }
+        }
     }
 }
 
@@ -211,14 +231,46 @@ __global__ void hk_mirror_kernel(const long long* at, long long pos_host, int ri
     }
 }
 
+// A recorded Q4_0 step.  One CTA a row: the Q4_0 row goes to the pinned mirror at its cell, and as Q8_0 into the ring.
+__global__ void hk_q4_store_kernel(const block_q4_0* __restrict__ stage_k, const block_q4_0* __restrict__ stage_v, const long long* at,
+                                   long long pos_host, int ring, int kvw, int8_t* k_codes, uint16_t* k_scales, int8_t* v_codes,
+                                   uint16_t* v_scales, uint8_t* h_k_q4, uint8_t* h_v_q4) {
+    const long long cell = (at ? *at : pos_host) + blockIdx.x;
+    const size_t r = (size_t) (cell % ring);
+    const int nb = kvw / 32;
+    const size_t q4row = (size_t) nb * sizeof(block_q4_0);
+    for (int w = 0; w < 2; ++w) {
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(w == 0 ? stage_k : stage_v) + (size_t) blockIdx.x * q4row;
+        uint8_t* host = (w == 0 ? h_k_q4 : h_v_q4) + (size_t) cell * q4row;
+        int8_t* codes = (w == 0 ? k_codes : v_codes) + r * kvw;
+        uint16_t* scales = (w == 0 ? k_scales : v_scales) + r * nb;
+        for (int i = threadIdx.x; i < (int) q4row; i += blockDim.x) host[i] = src[i];
+        for (int i = threadIdx.x; i < kvw; i += blockDim.x) {
+            const int j = i & 31;
+            const uint8_t byte = src[(size_t) (i >> 5) * 18 + 2 + (j & 15)];
+            codes[i] = (int8_t) ((int) (j < 16 ? (byte & 0x0F) : (byte >> 4)) - 8);
+        }
+        for (int b = threadIdx.x; b < nb; b += blockDim.x) scales[b] = (uint16_t) (src[(size_t) b * 18] | (src[(size_t) b * 18 + 1] << 8));
+    }
+}
+
 }  // namespace
+
+void q4_hk_q4_store(const block_q4_0* stage_k, const block_q4_0* stage_v, const long long* at, long long pos, int rows, int ring,
+                    int kvw, int8_t* k_codes, uint16_t* k_scales, int8_t* v_codes, uint16_t* v_scales, uint8_t* h_k_q4,
+                    uint8_t* h_v_q4, void* stream) {
+    if (rows <= 0) return;
+    hk_q4_store_kernel<<<rows, 128, 0, cs(stream)>>>(stage_k, stage_v, at, pos, ring, kvw, k_codes, k_scales, v_codes, v_scales, h_k_q4,
+                                                     h_v_q4);
+    checked("hk_q4_store");
+}
 
 void q4_hk_translate(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
                      long long ring_lo, const long long* at, int n_call, int slack, int ring, int slots, int bypass,
                      const Q4HkLayer& L, const Q4HkScratch& S, void* stream) {
     if (rows <= 0) return;
     bool aligned = L.n_planes >= 1 && L.n_planes <= 4;
-    for (int p = 0; aligned && p < L.n_planes; ++p) aligned = L.plane[p].row_bytes > 0 && L.plane[p].row_bytes % 16 == 0;
+    for (int p = 0; aligned && p < L.n_planes; ++p) aligned = L.plane[p].row_bytes > 0 && (L.plane[p].conv != 0 || L.plane[p].row_bytes % 16 == 0);
     if (slots < kWays || slots % kWays != 0 || !aligned)
         throw std::invalid_argument("q4_hk_translate: slots must be a multiple of 32, 1 to 4 planes with rows of a multiple of 16 bytes");
     const int sets = slots / kWays;
@@ -282,6 +334,10 @@ void q4_hk_totals(const Q4HkScratch&, unsigned long long*, unsigned long long*, 
     throw std::runtime_error("--kv-block-cache is supported on CUDA and HIP builds only");
 }
 void q4_hk_clear(uint64_t*, int, void*) { throw std::runtime_error("--kv-block-cache is supported on CUDA and HIP builds only"); }
+void q4_hk_q4_store(const block_q4_0*, const block_q4_0*, const long long*, long long, int, int, int, int8_t*, uint16_t*, int8_t*,
+                    uint16_t*, uint8_t*, uint8_t*, void*) {
+    throw std::runtime_error("--kv-block-cache is supported on CUDA and HIP builds only");
+}
 bool q4_hk_supported() { return false; }
 
 #endif
