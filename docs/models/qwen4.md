@@ -420,13 +420,13 @@ The same RTX 4060 8 GB, UD-IQ4_XS, draft on, 1,024 generated tokens, one run per
 | `q8_0` (the tables above) | 160K | 70.4 (1,683 experts) | 74.0 |
 | | 252K | 62.3 (940) | 74.2 |
 | `fp16` | 160K | 56.2 (43%) | 71.2 (69%) |
-| | 252K | stops: not enough VRAM at 200,704 rows | 67.1 (78%), cut mid-prompt at 131,072 tokens |
+| | 252K | stops: not enough VRAM at 200,704 rows | 67.8 (76%), cut mid-prompt at 131,072 tokens |
 | `q4_0` | 160K | 64.0 (55%) | 79.4 (63%) |
-| | 252K | stops: not enough VRAM at 253,952 rows | 52.4 (39%), cut mid-prompt at 196,608 tokens |
+| | 252K | stops: not enough VRAM at 253,952 rows | 71.0 (76%), cut mid-prompt at 196,608 tokens |
 | `nvfp4` | 160K | 79.1 (72%) | 77.2 (81%) |
 | | 252K | 71.0 (69%) | 76.2 (80%) |
 
-Prompt read is the same with and without the cache wherever the cache is whole while the prompt is read (1,895 to 1,954 tokens/s at 160K). Where a prompt does not fit, the cache is cut mid-prompt and the rest is read through the per-token gather: `fp16` at 252K read at 275 tokens/s overall and `q4_0` at 805. `fp16` gains the most (27% at 160K), `nvfp4` the least (its cache is small enough that plain keeps most experts at 160K; the 2% difference there is inside the run-to-run spread). One result to read with care: `q4_0` at 252K was cut at 196,608 tokens and gave back 3.0 GiB, but the expert cache stayed at 0 experts at that moment and ended at 39% of experts from VRAM; `fp16`'s mid-prompt cut grew it from 0 to 1,943 experts. That was not investigated.
+Prompt read is the same with and without the cache wherever the cache is whole while the prompt is read (1,895 to 1,954 tokens/s at 160K). Where a prompt does not fit, the cache is cut mid-prompt and the rest is read through the per-token gather: `fp16` at 252K read at 275 tokens/s overall and `q4_0` at 805. `fp16` gains the most (27% at 160K), `nvfp4` the least (its cache is small enough that plain keeps most experts at 160K; the 2% difference there is inside the run-to-run spread). The two 252K cells with the cache were cut mid-prompt (the card could not map more of the whole cache) and the cut gave 2.4 GiB (`fp16`) and 3.0 GiB (`q4_0`) back to the expert cache (0 to 1,943 and 0 to 1,844 experts). A first `q4_0` run at 252K gave 52.4 tokens/s and 39% of experts: its cut took 41 ms, inside the 120 ms window of the VRAM poll limiter, so the poll that hands the freed VRAM to the experts was skipped and the cache stayed at 0 experts; `demote_kv()` now resets the limiter when it frees memory (found by reproducing the cut at 160K with a larger `--vram-reserve-mib`).
 
 ### On HIP
 
@@ -515,7 +515,7 @@ matters most; use this where every selected block must be exact. The quality los
 - The cache's age clock is 32 bits and ticks once for every layer of every step: it wraps after about 50 days of continuous
   decoding and starts again with every new conversation.
 - Not run: SYCL and Metal builds (they refuse `--kv-block-cache` at start-up), batched serving (`--batch` turns this
-  setting off), cards other than an RTX 4060 and an RX 5700 XT, contexts above 252K (see above), `fp16`, `q4_0` and `nvfp4` at engine level on HIP (`poly_qwen4_test` passes for the four layouts on an RX 5700 XT; `nvfp4` is refused on HIP), and why `q4_0` at 252K gets few experts after its cut.
+  setting off), cards other than an RTX 4060 and an RX 5700 XT, contexts above 252K (see above), the `--serve` rewind and promote run for formats other than `q8_0`, `fp16`, `q4_0` and `nvfp4` at engine level on HIP (`poly_qwen4_test` passes for the four layouts on an RX 5700 XT; `nvfp4` is refused on HIP).
 
 ## Long prompts: the sparse-attention indexer
 
