@@ -411,6 +411,23 @@ Prompt read, tokens/s:
   misses are blocks that are new, not blocks that were evicted), so the 735 MB of the larger cache only takes VRAM from experts.
 - **With `--kv-block-stage-above 0`** the prompt read is 250 to 570 tokens/s: a 252K prompt takes 17 minutes instead of about 2.
 
+### Other KV formats
+
+The same RTX 4060 8 GB, UD-IQ4_XS, draft on, 1,024 generated tokens, one run per cell, with the default setting (`--kv <format> --kv-block-cache`, a cut when the prompt ends) against plain `--kv <format>`. Decode, tokens/s (experts from VRAM at the end of the run):
+
+| Format | Context | Plain | With the block cache |
+|---|---:|---:|---:|
+| `q8_0` (the tables above) | 160K | 70.4 (1,683 experts) | 74.0 |
+| | 252K | 62.3 (940) | 74.2 |
+| `fp16` | 160K | 56.2 (43%) | 71.2 (69%) |
+| | 252K | stops: not enough VRAM at 200,704 rows | 67.1 (78%), cut mid-prompt at 131,072 tokens |
+| `q4_0` | 160K | 64.0 (55%) | 79.4 (63%) |
+| | 252K | stops: not enough VRAM at 253,952 rows | 52.4 (39%), cut mid-prompt at 196,608 tokens |
+| `nvfp4` | 160K | 79.1 (72%) | 77.2 (81%) |
+| | 252K | 71.0 (69%) | 76.2 (80%) |
+
+Prompt read is the same with and without the cache wherever the cache is whole while the prompt is read (1,895 to 1,954 tokens/s at 160K). Where a prompt does not fit, the cache is cut mid-prompt and the rest is read through the per-token gather: `fp16` at 252K read at 275 tokens/s overall and `q4_0` at 805. `fp16` gains the most (27% at 160K), `nvfp4` the least (its cache is small enough that plain keeps most experts at 160K; the 2% difference there is inside the run-to-run spread). One result to read with care: `q4_0` at 252K was cut at 196,608 tokens and gave back 3.0 GiB, but the expert cache stayed at 0 experts at that moment and ended at 39% of experts from VRAM; `fp16`'s mid-prompt cut grew it from 0 to 1,943 experts. That was not investigated.
+
 ### On HIP
 
 ![HIP: decode and prompt-read speed against context](../images/hostkv-vs-context-hip.svg)
@@ -458,6 +475,8 @@ under the OS's budget for the process). Decode, tokens/s, and prompt read, token
 - `poly_qwen4_test`: `hk_translate_bits` for each format (one and four query rows, a stream and a replayed graph, the fused v3 kernel on and
   off), `hk_q4_store` (the recorded Q4_0 step against `dequant_q4_to_q8`), and a measurement of the v3 gate epilogue against a separate gate on a plain
   cache (about 19% of outputs differ in the last bit, which is why the engine-level checks roll the switch back).
+- On an RX 5700 XT (HIP, gfx1010): the same `poly_qwen4_test` kernel checks pass for the `q8_0`, `fp16`, `nvfp4` and `q4_0` layouts and for `hk_q4_store`
+  (the test's one failure there, `q4_moe_combine_gr_write` at 1.19e-07, is not from this change). Engine-level HIP runs of the new formats were not done.
 - The default path with the new settings off: the same tokens as the previous commit (1,500 tokens, experts frozen).
 
 ### Against BasinKV
@@ -474,7 +493,7 @@ matters most; use this where every selected block must be exact. The quality los
 ### Limits
 
 - **KV formats.** `fp16`, `q8_0`, `q4_0` and `nvfp4`. The tables in this section were measured with `q8_0`; the other formats
-  were checked for exactness (below) but their speed was not tabulated here. The pinned rows cost RAM and PCIe traffic in
+  are in "Other KV formats" below. The pinned rows cost RAM and PCIe traffic in
   proportion to the format's row size, so `fp16` moves about twice the bytes of `q8_0` for a block that misses the cache.
   Bit identity with plain `--kv` is shown with the default-on fused kernels rolled back (see "What was checked"); with them
   on, the plain path's fused attention epilogue and the cut path's separate gate round differently in the last bit.
@@ -496,7 +515,7 @@ matters most; use this where every selected block must be exact. The quality los
 - The cache's age clock is 32 bits and ticks once for every layer of every step: it wraps after about 50 days of continuous
   decoding and starts again with every new conversation.
 - Not run: SYCL and Metal builds (they refuse `--kv-block-cache` at start-up), batched serving (`--batch` turns this
-  setting off), cards other than an RTX 4060 and an RX 5700 XT, contexts above 252K (see above), speed tables for `fp16`, `q4_0` and `nvfp4`, and the formats on HIP (see below).
+  setting off), cards other than an RTX 4060 and an RX 5700 XT, contexts above 252K (see above), `fp16`, `q4_0` and `nvfp4` at engine level on HIP (`poly_qwen4_test` passes for the four layouts on an RX 5700 XT; `nvfp4` is refused on HIP), and why `q4_0` at 252K gets few experts after its cut.
 
 ## Long prompts: the sparse-attention indexer
 
