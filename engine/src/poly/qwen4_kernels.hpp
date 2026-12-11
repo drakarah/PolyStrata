@@ -454,15 +454,22 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
 
 // ---- 10. Opt-in host-resident attention K/V with a VRAM block cache (--kv-block-cache N; qwen4_hostkv.cu, CUDA only) ----
 
+/// One plane of a K/V row: the layer's VRAM array (the ring's rows first, then the cache's, then the bypass's) and the pinned
+/// mirror (device-readable, one row per cell), `row_bytes` a row, a multiple of 16.  Q8_0 has four planes (K codes, V codes, K
+/// scales, V scales), FP16 and NVFP4 two (K, V).
+struct Q4HkPlane {
+    uint8_t* dev = nullptr;
+    const uint8_t* host = nullptr;
+    int row_bytes = 0;
+};
+
 /// One attention layer's cache: 32-way sets of 4-cell blocks, an entry being (age << 32) | (block + 1), 0 = empty.  The VRAM
 /// arrays hold `ring` resident rows first, then the cache's slots * 4 rows, then the bypass slots' rows; the mirror holds every
-/// row in pinned memory (device-readable).  Q8_0 K/V only.
+/// row in pinned memory (device-readable).
 struct Q4HkLayer {
     uint64_t* ent = nullptr;                                   ///< [slots]
-    int8_t* k_codes = nullptr; uint16_t* k_scales = nullptr;   ///< VRAM
-    int8_t* v_codes = nullptr; uint16_t* v_scales = nullptr;
-    const int8_t* h_k_codes = nullptr; const uint16_t* h_k_scales = nullptr;   ///< pinned mirror
-    const int8_t* h_v_codes = nullptr; const uint16_t* h_v_scales = nullptr;
+    Q4HkPlane plane[4];
+    int n_planes = 0;
 };
 
 /// Scratch the layers share (one stream): `mark` has an int per block of the context (zero between calls); `miss_blk` and
@@ -482,11 +489,11 @@ struct Q4HkScratch {
 /// caller keeps `rows` within what the cache and its bypass hold (rows * (sel_cap / 4 + 2) <= slots / 2 + bypass).
 void q4_hk_translate(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
                      long long ring_lo, const long long* at, int n_call, int slack, int ring, int slots, int bypass,
-                     const Q4HkLayer& L, const Q4HkScratch& S, int crow, int srow, void* stream);
+                     const Q4HkLayer& L, const Q4HkScratch& S, void* stream);
 /// `ring_lo`: the oldest cell the ring holds.  With `at` (the device's position of the call's first token, for a recorded
 /// graph) it is max(0, *at + n_call - ring + slack) instead.  The clock of the cache's ages is on the card (ticked a call).
 /// The newest `rows` rows from the ring (where the store put them) to the pinned mirror, from position *at (or `pos`).
-void q4_hk_mirror(const Q4HkLayer& L, const long long* at, long long pos, int rows, int ring, int crow, int srow, void* stream);
+void q4_hk_mirror(const Q4HkLayer& L, const long long* at, long long pos, int rows, int ring, void* stream);
 /// out = *at + off, on the card.
 void q4_hk_at_add(const long long* at, int off, long long* out, void* stream);
 /// Sets the scratch for the first call: empty counters, clock 1 (the run's totals stay).

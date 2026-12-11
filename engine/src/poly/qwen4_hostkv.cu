@@ -139,10 +139,7 @@ __device__ __forceinline__ void copy_vec16(void* dst, const void* src, size_t by
 // One CTA a missing block: its first warp claims a slot, then all of its threads copy the block's 4 cells' K and V codes and
 // scales from the pinned mirror into the slot's rows.
 __global__ void hk_insert_fill_kernel(int slots, int sets, int bypass, uint64_t* ent, const int32_t* miss_blk,
-                                      int32_t* miss_slot, int32_t* counters_base, int ring, int crow,
-                                      int srow, int8_t* k_codes, uint16_t* k_scales, int8_t* v_codes, uint16_t* v_scales,
-                                      const int8_t* h_k_codes, const uint16_t* h_k_scales, const int8_t* h_v_codes,
-                                      const uint16_t* h_v_scales) {
+                                      int32_t* miss_slot, int32_t* counters_base, int ring, Q4HkLayer L) {
     __shared__ int s_slot;
     const uint32_t clk = hk_clock(counters_base);
     int32_t* counters = counters_base + 4 * (clk & 1u);
@@ -158,12 +155,10 @@ __global__ void hk_insert_fill_kernel(int slots, int sets, int bypass, uint64_t*
     }
     __syncthreads();
     const size_t dr = (size_t) ring + (size_t) s_slot * 4, sr = (size_t) miss_blk[i] * 4;
-    copy_vec16(k_codes + dr * crow, h_k_codes + sr * crow, (size_t) 4 * crow, threadIdx.x, blockDim.x);
-    copy_vec16(v_codes + dr * crow, h_v_codes + sr * crow, (size_t) 4 * crow, threadIdx.x, blockDim.x);
-    copy_vec16(reinterpret_cast<uint8_t*>(k_scales) + dr * srow, reinterpret_cast<const uint8_t*>(h_k_scales) + sr * srow,
-               (size_t) 4 * srow, threadIdx.x, blockDim.x);
-    copy_vec16(reinterpret_cast<uint8_t*>(v_scales) + dr * srow, reinterpret_cast<const uint8_t*>(h_v_scales) + sr * srow,
-               (size_t) 4 * srow, threadIdx.x, blockDim.x);
+    for (int p = 0; p < L.n_planes; ++p) {
+        const int rb = L.plane[p].row_bytes;
+        copy_vec16(L.plane[p].dev + dr * rb, L.plane[p].host + sr * rb, (size_t) 4 * rb, threadIdx.x, blockDim.x);
+    }
 }
 
 // The cells that missed: their blocks have slots now.
@@ -206,27 +201,26 @@ __global__ void hk_reset_kernel(int32_t* counters_base) {
 
 // The newest rows of a recorded step go to the pinned mirror, from the ring where the store put them: a kernel, not a copy, for the
 // copy's host address would be fixed in the recording.  One CTA a row.
-__global__ void hk_mirror_kernel(const long long* at, long long pos_host, int ring, int crow, int srow, const int8_t* k_codes,
-                                 const uint16_t* k_scales, const int8_t* v_codes, const uint16_t* v_scales, int8_t* h_k_codes,
-                                 uint16_t* h_k_scales, int8_t* h_v_codes, uint16_t* h_v_scales) {
+__global__ void hk_mirror_kernel(const long long* at, long long pos_host, int ring, Q4HkLayer L) {
     const long long cell = (at ? *at : pos_host) + blockIdx.x;
     const size_t r = (size_t) (cell % ring);
-    copy_vec16(h_k_codes + (size_t) cell * crow, k_codes + r * crow, (size_t) crow, threadIdx.x, blockDim.x);
-    copy_vec16(h_v_codes + (size_t) cell * crow, v_codes + r * crow, (size_t) crow, threadIdx.x, blockDim.x);
-    copy_vec16(reinterpret_cast<uint8_t*>(h_k_scales) + (size_t) cell * srow, reinterpret_cast<const uint8_t*>(k_scales) + r * srow,
-               (size_t) srow, threadIdx.x, blockDim.x);
-    copy_vec16(reinterpret_cast<uint8_t*>(h_v_scales) + (size_t) cell * srow, reinterpret_cast<const uint8_t*>(v_scales) + r * srow,
-               (size_t) srow, threadIdx.x, blockDim.x);
+    for (int p = 0; p < L.n_planes; ++p) {
+        const int rb = L.plane[p].row_bytes;
+        copy_vec16(const_cast<uint8_t*>(L.plane[p].host) + (size_t) cell * rb, L.plane[p].dev + r * rb, (size_t) rb, threadIdx.x,
+                   blockDim.x);   // (the mirror is written here; the fill reads it)
+    }
 }
 
 }  // namespace
 
 void q4_hk_translate(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
                      long long ring_lo, const long long* at, int n_call, int slack, int ring, int slots, int bypass,
-                     const Q4HkLayer& L, const Q4HkScratch& S, int crow, int srow, void* stream) {
+                     const Q4HkLayer& L, const Q4HkScratch& S, void* stream) {
     if (rows <= 0) return;
-    if (slots < kWays || slots % kWays != 0 || crow % 16 != 0 || srow % 16 != 0)
-        throw std::invalid_argument("q4_hk_translate: slots must be a multiple of 32, row sizes of 16 bytes");
+    bool aligned = L.n_planes >= 1 && L.n_planes <= 4;
+    for (int p = 0; aligned && p < L.n_planes; ++p) aligned = L.plane[p].row_bytes > 0 && L.plane[p].row_bytes % 16 == 0;
+    if (slots < kWays || slots % kWays != 0 || !aligned)
+        throw std::invalid_argument("q4_hk_translate: slots must be a multiple of 32, 1 to 4 planes with rows of a multiple of 16 bytes");
     const int sets = slots / kWays;
     const int max_miss = rows * (sel_cap / 4 + 2);
     if (max_miss > S.miss_cap) throw std::invalid_argument("q4_hk_translate: more rows than the scratch holds");
@@ -235,9 +229,7 @@ void q4_hk_translate(const int32_t* sel_ids, int sel_cap, const int32_t* sel_cou
     hk_probe_kernel<<<grid, 256, 0, st>>>(sel_ids, sel_cap, sel_count, out_ids, ring_lo, at, n_call, slack, ring, sets, L.ent, S.mark,
                                           S.miss_blk, S.counters, S.miss_cap);
     checked("hk_probe");
-    hk_insert_fill_kernel<<<max_miss, 128, 0, st>>>(slots, sets, bypass, L.ent, S.miss_blk, S.miss_slot, S.counters, ring, crow, srow,
-                                                    L.k_codes, L.k_scales, L.v_codes, L.v_scales, L.h_k_codes, L.h_k_scales,
-                                                    L.h_v_codes, L.h_v_scales);
+    hk_insert_fill_kernel<<<max_miss, 128, 0, st>>>(slots, sets, bypass, L.ent, S.miss_blk, S.miss_slot, S.counters, ring, L);
     checked("hk_insert_fill");
     hk_resolve_kernel<<<grid, 256, 0, st>>>(sel_ids, sel_cap, sel_count, out_ids, ring, S.mark, S.miss_slot);
     checked("hk_resolve");
@@ -245,11 +237,9 @@ void q4_hk_translate(const int32_t* sel_ids, int sel_cap, const int32_t* sel_cou
     checked("hk_unmark");
 }
 
-void q4_hk_mirror(const Q4HkLayer& L, const long long* at, long long pos, int rows, int ring, int crow, int srow, void* stream) {
+void q4_hk_mirror(const Q4HkLayer& L, const long long* at, long long pos, int rows, int ring, void* stream) {
     if (rows <= 0) return;
-    hk_mirror_kernel<<<rows, 128, 0, cs(stream)>>>(at, pos, ring, crow, srow, L.k_codes, L.k_scales, L.v_codes, L.v_scales,
-                                                   const_cast<int8_t*>(L.h_k_codes), const_cast<uint16_t*>(L.h_k_scales),
-                                                   const_cast<int8_t*>(L.h_v_codes), const_cast<uint16_t*>(L.h_v_scales));   // (the fill reads them)
+    hk_mirror_kernel<<<rows, 128, 0, cs(stream)>>>(at, pos, ring, L);
     checked("hk_mirror");
 }
 
@@ -280,10 +270,10 @@ bool q4_hk_supported() { return true; }
 #else
 
 void q4_hk_translate(const int32_t*, int, const int32_t*, int, int32_t*, long long, const long long*, int, int, int, int, int,
-                     const Q4HkLayer&, const Q4HkScratch&, int, int, void*) {
+                     const Q4HkLayer&, const Q4HkScratch&, void*) {
     throw std::runtime_error("--kv-block-cache is supported on CUDA and HIP builds only");
 }
-void q4_hk_mirror(const Q4HkLayer&, const long long*, long long, int, int, int, int, void*) {
+void q4_hk_mirror(const Q4HkLayer&, const long long*, long long, int, int, void*) {
     throw std::runtime_error("--kv-block-cache is supported on CUDA and HIP builds only");
 }
 void q4_hk_at_add(const long long*, int, long long*, void*) { throw std::runtime_error("--kv-block-cache is supported on CUDA and HIP builds only"); }

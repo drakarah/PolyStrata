@@ -596,42 +596,82 @@ void test_qsa_g8_bits(std::mt19937& rng) {
     std::printf("PASS qsa_g8_bits (eight heads a KV head: %d outputs, the general kernel's bits)\n", checked);
 }
 
-// --kv-block-cache (qwen4_hostkv.cu): QSA decode through the VRAM block cache gives the bits of a full VRAM cache.
-void test_hk_translate_bits(std::mt19937& rng) {
+// --kv-block-cache (qwen4_hostkv.cu): QSA decode through the VRAM block cache gives the bits of a full VRAM cache, for each KV
+// layout: 0 = Q8_0 (four planes: K codes, V codes, K scales, V scales), 1 = FP16 (K, V), 2 = NVFP4 (K, V).
+void test_hk_translate_bits_fmt(std::mt19937& rng, int fmt, int rows) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    const int n_head = 16, n_kv = 2, dim = 256, sel_cap = 2056, rows = 4, steps = 16;
+    const int n_head = 16, n_kv = 2, dim = 256, sel_cap = 2056, steps = 16;
     const int n_cells = 20001, ring = 4096;   // an odd end: the newest block is partial
-    const size_t crow = (size_t) n_kv * dim, srow = (size_t) n_kv * (dim / 32) * 2;
+    const size_t kvw = (size_t) n_kv * dim;
+    std::vector<size_t> rb;   // row bytes of each plane
+    if (fmt == 0) rb = {kvw, kvw, (size_t) n_kv * (dim / 32) * 2, (size_t) n_kv * (dim / 32) * 2};
+    else if (fmt == 1) rb = {kvw * 2, kvw * 2};
+    else rb = {kv_nvfp4_bytes_per_row(n_kv, dim), kv_nvfp4_bytes_per_row(n_kv, dim)};
+    const int np = (int) rb.size();
+    const char* fmt_name = fmt == 0 ? "q8_0" : fmt == 1 ? "fp16" : "nvfp4";
     // the whole cache, as the pinned mirror (and, for the reference, on the card)
-    int8_t *h_kc, *h_vc; uint16_t *h_ks, *h_vs;
-    ck(cudaHostAlloc(&h_kc, (size_t) n_cells * crow, cudaHostAllocPortable | cudaHostAllocMapped), "hk host"); ck(cudaHostAlloc(&h_vc, (size_t) n_cells * crow, cudaHostAllocPortable | cudaHostAllocMapped), "hk host");
-    ck(cudaHostAlloc(&h_ks, (size_t) n_cells * srow, cudaHostAllocPortable | cudaHostAllocMapped), "hk host"); ck(cudaHostAlloc(&h_vs, (size_t) n_cells * srow, cudaHostAllocPortable | cudaHostAllocMapped), "hk host");
-    for (size_t i = 0; i < (size_t) n_cells * crow; ++i) { h_kc[i] = (int8_t) ((int) (rng() % 255) - 127); h_vc[i] = (int8_t) ((int) (rng() % 255) - 127); }
-    for (size_t i = 0; i < (size_t) n_cells * srow / 2; ++i) {
-        const __half a = __float2half(0.002f + 0.01f * (float) (rng() % 1000) / 1000.f), b = __float2half(0.002f + 0.01f * (float) (rng() % 1000) / 1000.f);
-        std::memcpy(&h_ks[i], &a, 2); std::memcpy(&h_vs[i], &b, 2);
+    std::vector<uint8_t*> host(np), ref(np);
+    for (int p = 0; p < np; ++p) {
+        ck(cudaHostAlloc(&host[p], (size_t) n_cells * rb[p], cudaHostAllocPortable | cudaHostAllocMapped), "hk host");
+        ck(cudaMalloc(&ref[p], (size_t) n_cells * rb[p]), "hk ref");
     }
-    int8_t *r_kc, *r_vc; uint16_t *r_ks, *r_vs;
-    ck(cudaMalloc(&r_kc, (size_t) n_cells * crow), "hk ref"); ck(cudaMalloc(&r_vc, (size_t) n_cells * crow), "hk ref");
-    ck(cudaMalloc(&r_ks, (size_t) n_cells * srow), "hk ref"); ck(cudaMalloc(&r_vs, (size_t) n_cells * srow), "hk ref");
-    ck(cudaMemcpy(r_kc, h_kc, (size_t) n_cells * crow, cudaMemcpyHostToDevice), "c"); ck(cudaMemcpy(r_vc, h_vc, (size_t) n_cells * crow, cudaMemcpyHostToDevice), "c");
-    ck(cudaMemcpy(r_ks, h_ks, (size_t) n_cells * srow, cudaMemcpyHostToDevice), "c"); ck(cudaMemcpy(r_vs, h_vs, (size_t) n_cells * srow, cudaMemcpyHostToDevice), "c");
+    if (fmt == 0) {
+        for (int p = 0; p < 2; ++p)
+            for (size_t i = 0; i < (size_t) n_cells * rb[p]; ++i) host[p][i] = (uint8_t) (int8_t) ((int) (rng() % 255) - 127);
+        for (int p = 2; p < 4; ++p)
+            for (size_t i = 0; i < (size_t) n_cells * rb[p] / 2; ++i) {
+                const __half a = __float2half(0.002f + 0.01f * (float) (rng() % 1000) / 1000.f);
+                std::memcpy(host[p] + 2 * i, &a, 2);
+            }
+    } else {   // valid rows from random floats: finite halves, and NVFP4 as the engine's quantizer writes them
+        const size_t n = (size_t) n_cells * kvw;
+        for (int p = 0; p < 2; ++p) {
+            auto x = rand_vec(n, rng, 0.5f);
+            if (fmt == 1) {
+                for (size_t i = 0; i < n; ++i) {
+                    const __half h = __float2half(x[i]);
+                    std::memcpy(host[p] + 2 * i, &h, 2);
+                }
+            } else {
+                const size_t hb = kv_nvfp4_bytes_per_head(dim);
+                for (int c = 0; c < n_cells; ++c)
+                    for (int h = 0; h < n_kv; ++h)
+                        kv_nvfp4_quantize_head_host(x.data() + (size_t) c * kvw + (size_t) h * dim, dim,
+                                                    host[p] + (size_t) c * rb[p] + (size_t) h * hb);
+            }
+        }
+    }
+    for (int p = 0; p < np; ++p) ck(cudaMemcpy(ref[p], host[p], (size_t) n_cells * rb[p], cudaMemcpyHostToDevice), "c");
+    // the engine's decode attends with a scratch (split-K): so does this test
+    const size_t part_floats = (size_t) 8 << 20;
+    float* d_part;
+    ck(cudaMalloc(&d_part, part_floats * 4), "hk part");
+    // attend over a set of planes (the cache's or the reference's)
+    auto attend = [&](const float* q, const std::vector<uint8_t*>& pl, const int32_t* ids, const int32_t* cnt, float* out, float scale,
+                      void* stream) {
+        if (fmt == 0)
+            q4_qsa_attend(q, nullptr, nullptr, Kvq8{(int8_t*) pl[0], (uint16_t*) pl[2]}, Kvq8{(int8_t*) pl[1], (uint16_t*) pl[3]}, ids,
+                          sel_cap, cnt, out, d_part, part_floats, dim, n_head, n_kv, rows, scale, 0, stream);
+        else if (fmt == 1)
+            q4_qsa_attend(q, (uint16_t*) pl[0], (uint16_t*) pl[1], Kvq8{}, Kvq8{}, ids, sel_cap, cnt, out, d_part, part_floats, dim, n_head,
+                          n_kv, rows, scale, 0, stream);
+        else
+            q4_qsa_attend_nvfp4(q, pl[0], pl[1], ids, sel_cap, cnt, out, d_part, part_floats, dim, n_head, n_kv, rows, scale, 0, stream);
+    };
     int checked = 0, differ = 0, misses = 0, bypassed = 0;
     for (const auto cfg : {std::pair<int, int>{4096, 512}, std::pair<int, int>{1024, 2048}}) {
         const int slots = cfg.first, bypass = cfg.second;
         const size_t vrows = (size_t) ring + 4 * (size_t) (slots + bypass);
-        int8_t *c_kc, *c_vc; uint16_t *c_ks, *c_vs; uint64_t* ent;
-        ck(cudaMalloc(&c_kc, vrows * crow), "hk cache"); ck(cudaMalloc(&c_vc, vrows * crow), "hk cache");
-        ck(cudaMalloc(&c_ks, vrows * srow), "hk cache"); ck(cudaMalloc(&c_vs, vrows * srow), "hk cache");
+        std::vector<uint8_t*> cache(np);
+        uint64_t* ent;
+        for (int p = 0; p < np; ++p) ck(cudaMalloc(&cache[p], vrows * rb[p]), "hk cache");
         ck(cudaMalloc(&ent, (size_t) slots * 8), "hk cache");
         ck(cudaMemset(ent, 0, (size_t) slots * 8), "z");
         // the ring holds the last `ring` cells at cell % ring
         for (int c = n_cells - ring; c < n_cells; ++c) {
             const size_t r = (size_t) (c % ring);
-            ck(cudaMemcpy(c_kc + r * crow, h_kc + (size_t) c * crow, crow, cudaMemcpyHostToDevice), "ring");
-            ck(cudaMemcpy(c_vc + r * crow, h_vc + (size_t) c * crow, crow, cudaMemcpyHostToDevice), "ring");
-            ck(cudaMemcpy(c_ks + r * srow / 2, h_ks + (size_t) c * srow / 2, srow, cudaMemcpyHostToDevice), "ring");
-            ck(cudaMemcpy(c_vs + r * srow / 2, h_vs + (size_t) c * srow / 2, srow, cudaMemcpyHostToDevice), "ring");
+            for (int p = 0; p < np; ++p)
+                ck(cudaMemcpy(cache[p] + r * rb[p], host[p] + (size_t) c * rb[p], rb[p], cudaMemcpyHostToDevice), "ring");
         }
         Q4HkScratch S;
         const int miss_cap = rows * (sel_cap / 4 + 2);
@@ -651,6 +691,10 @@ void test_hk_translate_bits(std::mt19937& rng) {
         std::vector<std::vector<int>> blocks(rows, std::vector<int>(512));
         for (auto& row : blocks) for (auto& b : row) b = (int) (rng() % ((n_cells - ring) / 4));
         const float scale = 1.0f / std::sqrt((float) dim);
+        Q4HkLayer L;
+        L.ent = ent;
+        L.n_planes = np;
+        for (int p = 0; p < np; ++p) { L.plane[p].dev = cache[p]; L.plane[p].host = host[p]; L.plane[p].row_bytes = (int) rb[p]; }
         for (int step = 0; step < steps; ++step) {
             for (auto& row : blocks) for (auto& b : row) if (rng() % 10 < 3) b = (int) (rng() % ((n_cells - ring) / 4));
             std::vector<int32_t> sel((size_t) rows * sel_cap), cnt(rows);
@@ -668,17 +712,14 @@ void test_hk_translate_bits(std::mt19937& rng) {
             ck(cudaMemcpy(d_q, q.data(), q.size() * 4, cudaMemcpyHostToDevice), "c");
             ck(cudaMemcpy(d_sel, sel.data(), sel.size() * 4, cudaMemcpyHostToDevice), "c");
             ck(cudaMemcpy(d_cnt, cnt.data(), cnt.size() * 4, cudaMemcpyHostToDevice), "c");
-            Q4HkLayer L;
-            L.ent = ent; L.k_codes = c_kc; L.k_scales = c_ks; L.v_codes = c_vc; L.v_scales = c_vs;
-            L.h_k_codes = h_kc; L.h_k_scales = h_ks; L.h_v_codes = h_vc; L.h_v_scales = h_vs;
             if (step % 2 == 0) {   // the host's ring edge, the default stream
-                q4_hk_translate(d_sel, sel_cap, d_cnt, rows, d_tr, n_cells - ring, nullptr, 0, 0, ring, slots, bypass, L, S, (int) crow, (int) srow, nullptr);
-                q4_qsa_attend(d_q, nullptr, nullptr, Kvq8{c_kc, c_ks}, Kvq8{c_vc, c_vs}, d_tr, sel_cap, d_cnt, d_out, nullptr, 0, dim, n_head, n_kv, rows, scale, 0, nullptr);
+                q4_hk_translate(d_sel, sel_cap, d_cnt, rows, d_tr, n_cells - ring, nullptr, 0, 0, ring, slots, bypass, L, S, nullptr);
+                attend(d_q, cache, d_tr, d_cnt, d_out, scale, nullptr);
             } else {   // as a recorded step: the position and the clock on the card, one graph launched every time (inputs change in place)
                 if (!captured) {
                     ck(cudaStreamBeginCapture(gst, cudaStreamCaptureModeThreadLocal), "capture");
-                    q4_hk_translate(d_sel, sel_cap, d_cnt, rows, d_tr, 0, d_at, 1, 0, ring, slots, bypass, L, S, (int) crow, (int) srow, gst);
-                    q4_qsa_attend(d_q, nullptr, nullptr, Kvq8{c_kc, c_ks}, Kvq8{c_vc, c_vs}, d_tr, sel_cap, d_cnt, d_out, nullptr, 0, dim, n_head, n_kv, rows, scale, 0, gst);
+                    q4_hk_translate(d_sel, sel_cap, d_cnt, rows, d_tr, 0, d_at, 1, 0, ring, slots, bypass, L, S, gst);
+                    attend(d_q, cache, d_tr, d_cnt, d_out, scale, gst);
                     ck(cudaStreamEndCapture(gst, &gr), "capture");
                     ck(cudaGraphInstantiateWithFlags(&ge, gr, 0), "instantiate");
                     captured = true;
@@ -686,23 +727,109 @@ void test_hk_translate_bits(std::mt19937& rng) {
                 ck(cudaGraphLaunch(ge, gst), "launch");
                 ck(cudaStreamSynchronize(gst), "graph");
             }
-            q4_qsa_attend(d_q, nullptr, nullptr, Kvq8{r_kc, r_ks}, Kvq8{r_vc, r_vs}, d_sel, sel_cap, d_cnt, d_out_ref, nullptr, 0, dim, n_head, n_kv, rows, scale, 0, nullptr);
+            attend(d_q, ref, d_sel, d_cnt, d_out_ref, scale, nullptr);
             ck(cudaDeviceSynchronize(), "hk");
             { unsigned long long m = 0, b = 0, cl = 0; q4_hk_totals(S, &m, &b, &cl); misses += (int) (m - seen_miss); bypassed += (int) (b - seen_bypass); seen_miss = m; seen_bypass = b; }
             std::vector<float> a(q.size()), b(q.size());
             ck(cudaMemcpy(a.data(), d_out, a.size() * 4, cudaMemcpyDeviceToHost), "c"); ck(cudaMemcpy(b.data(), d_out_ref, b.size() * 4, cudaMemcpyDeviceToHost), "c");
-            for (size_t i = 0; i < a.size(); ++i, ++checked) differ += std::memcmp(&a[i], &b[i], 4) != 0;
+            for (size_t i = 0; i < a.size(); ++i, ++checked) {
+                differ += std::memcmp(&a[i], &b[i], 4) != 0;
+                if (fmt == 2 && !std::isfinite(a[i])) { std::fprintf(stderr, "FAIL hk_translate_bits (%s): non-finite output (the rows are not valid)\n", fmt_name); std::exit(1); }
+            }
         }
-        cudaFree(c_kc); cudaFree(c_vc); cudaFree(c_ks); cudaFree(c_vs); cudaFree(ent); cudaFree(S.mark); cudaFree(S.miss_blk);
+        for (int p = 0; p < np; ++p) cudaFree(cache[p]);
+        cudaFree(ent); cudaFree(S.mark); cudaFree(S.miss_blk);
         cudaFree(S.miss_slot); cudaFree(S.counters); cudaFree(d_at); if (ge) cudaGraphExecDestroy(ge); if (gr) cudaGraphDestroy(gr); cudaStreamDestroy(gst); cudaFree(d_q); cudaFree(d_out_ref); cudaFree(d_out);
         cudaFree(d_sel); cudaFree(d_cnt); cudaFree(d_tr);
     }
-    cudaFree(r_kc); cudaFree(r_vc); cudaFree(r_ks); cudaFree(r_vs); cudaFreeHost(h_kc); cudaFreeHost(h_vc); cudaFreeHost(h_ks); cudaFreeHost(h_vs);
+    for (int p = 0; p < np; ++p) { cudaFree(ref[p]); cudaFreeHost(host[p]); }
+    cudaFree(d_part);
     if (differ != 0) {
-        std::fprintf(stderr, "FAIL hk_translate_bits: %d of %d outputs differ from a full VRAM cache\n", differ, checked);
+        std::fprintf(stderr, "FAIL hk_translate_bits (%s, %d rows): %d of %d outputs differ from a full VRAM cache\n", fmt_name, rows, differ, checked);
         std::exit(1);
     }
-    std::printf("PASS hk_translate_bits (%d outputs, a full VRAM cache's bits; %d blocks missed, %d through the bypass)\n", checked, misses, bypassed);
+    std::printf("PASS hk_translate_bits (%s, %d rows: %d outputs, a full VRAM cache's bits; %d blocks missed, %d through the bypass)\n", fmt_name, rows, checked, misses, bypassed);
+#else
+    (void) rng; (void) fmt;
+#endif
+}
+
+void test_hk_translate_bits(std::mt19937& rng) {
+    // with the fused v3 attention kernels on (the default) and off: the cache feeds either the bits of a full cache
+    for (const int v3 : {-1, 0}) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        q4_qsa_v3_override(v3);
+#endif
+        std::printf("  (STRATA_QSA_V3 %s)\n", v3 == 0 ? "off" : "default");
+        for (int fmt = 0; fmt < 3; ++fmt)
+            for (const int rows : {1, 4}) test_hk_translate_bits_fmt(rng, fmt, rows);   // a decode step is one row
+    }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    q4_qsa_v3_override(-1);
+#endif
+}
+
+// The fused v3 kernel's gate epilogue against the same attention followed by a separate sigmoid gate, on a plain cache (no block
+// cache involved).  Whether they are the same bits is a property of that default-on switch, which is why the engine-level parity
+// checks roll it back; the cache's kernels (hk_translate_bits) match a full cache's bits with the switch either way.
+void test_qsa_v3_gate_epilogue(std::mt19937& rng) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    const int n_head = 16, n_kv = 2, dim = 256, sel_cap = 2056, rows = 1, n_cells = 12000;
+    const size_t kvw = (size_t) n_kv * dim, hq = (size_t) n_head * dim;
+    for (int fmt = 1; fmt < 3; ++fmt) {   // fp16, nvfp4
+        std::vector<uint8_t> hk(fmt == 1 ? n_cells * kvw * 2 : n_cells * kv_nvfp4_bytes_per_row(n_kv, dim)), hv(hk.size());
+        for (int p = 0; p < 2; ++p) {
+            auto x = rand_vec((size_t) n_cells * kvw, rng, 0.5f);
+            std::vector<uint8_t>& dst = p == 0 ? hk : hv;
+            if (fmt == 1) {
+                for (size_t i = 0; i < x.size(); ++i) { const __half h = __float2half(x[i]); std::memcpy(dst.data() + 2 * i, &h, 2); }
+            } else {
+                const size_t rb = kv_nvfp4_bytes_per_row(n_kv, dim), hb = kv_nvfp4_bytes_per_head(dim);
+                for (int c = 0; c < n_cells; ++c)
+                    for (int h = 0; h < n_kv; ++h)
+                        kv_nvfp4_quantize_head_host(x.data() + (size_t) c * kvw + (size_t) h * dim, dim, dst.data() + (size_t) c * rb + (size_t) h * hb);
+            }
+        }
+        uint8_t *dk, *dv; float *dq, *dqg, *d_fused, *d_plain, *d_part; int32_t *d_sel, *d_cnt;
+        ck(cudaMalloc(&dk, hk.size()), "m"); ck(cudaMalloc(&dv, hv.size()), "m");
+        ck(cudaMemcpy(dk, hk.data(), hk.size(), cudaMemcpyHostToDevice), "c"); ck(cudaMemcpy(dv, hv.data(), hv.size(), cudaMemcpyHostToDevice), "c");
+        const size_t part_floats = (size_t) 8 << 20;
+        ck(cudaMalloc(&dq, rows * hq * 4), "m"); ck(cudaMalloc(&dqg, rows * 2 * hq * 4), "m");
+        ck(cudaMalloc(&d_fused, rows * hq * 4), "m"); ck(cudaMalloc(&d_plain, rows * hq * 4), "m"); ck(cudaMalloc(&d_part, part_floats * 4), "m");
+        ck(cudaMalloc(&d_sel, (size_t) rows * sel_cap * 4), "m"); ck(cudaMalloc(&d_cnt, rows * 4), "m");
+        int checked = 0, differ = 0; double maxrel = 0;
+        for (int step = 0; step < 24; ++step) {
+            auto q = rand_vec(rows * hq, rng, 0.5f);
+            auto qg = rand_vec(rows * 2 * hq, rng, 1.0f);
+            std::vector<int32_t> sel((size_t) rows * sel_cap, -1), cnt(rows, 0);
+            for (int j = 0; j < 2048; ++j) sel[j] = (int32_t) (rng() % n_cells);
+            cnt[0] = 2048;
+            ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice), "c"); ck(cudaMemcpy(dqg, qg.data(), qg.size() * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_sel, sel.data(), sel.size() * 4, cudaMemcpyHostToDevice), "c"); ck(cudaMemcpy(d_cnt, cnt.data(), 4, cudaMemcpyHostToDevice), "c");
+            const float scale = 1.0f / std::sqrt((float) dim);
+            const uint16_t* kf = fmt == 1 ? (const uint16_t*) dk : nullptr;
+            const uint16_t* vf = fmt == 1 ? (const uint16_t*) dv : nullptr;
+            const bool ok = q4_qsa_attend_v3(dq, kf, vf, Kvq8{}, Kvq8{}, fmt == 2 ? dk : nullptr, fmt == 2 ? dv : nullptr, d_sel, sel_cap, d_cnt,
+                                             d_fused, d_part, part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr, dqg, nullptr);
+            if (!ok) { std::printf("SKIP qsa_v3_gate_epilogue (v3 not available on this device)\n"); return; }
+            if (fmt == 1)
+                q4_qsa_attend(dq, kf, vf, Kvq8{}, Kvq8{}, d_sel, sel_cap, d_cnt, d_plain, d_part, part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr);
+            else
+                q4_qsa_attend_nvfp4(dq, dk, dv, d_sel, sel_cap, d_cnt, d_plain, d_part, part_floats, dim, n_head, n_kv, rows, scale, 0, nullptr);
+            mul_sigmoid(d_plain, dqg + dim, dim, rows * n_head, 2 * dim, false, nullptr);
+            ck(cudaDeviceSynchronize(), "gate epilogue");
+            std::vector<float> a(rows * hq), b(rows * hq);
+            ck(cudaMemcpy(a.data(), d_fused, a.size() * 4, cudaMemcpyDeviceToHost), "c"); ck(cudaMemcpy(b.data(), d_plain, b.size() * 4, cudaMemcpyDeviceToHost), "c");
+            for (size_t i = 0; i < a.size(); ++i, ++checked) {
+                differ += std::memcmp(&a[i], &b[i], 4) != 0;
+                maxrel = std::max(maxrel, (double) std::fabs(a[i] - b[i]) / (std::fabs((double) b[i]) + 1e-6));
+            }
+        }
+        cudaFree(dk); cudaFree(dv); cudaFree(dq); cudaFree(dqg); cudaFree(d_fused); cudaFree(d_plain); cudaFree(d_part); cudaFree(d_sel); cudaFree(d_cnt);
+        std::printf("INFO qsa_v3_gate_epilogue (%s): fused gate vs separate gate: %d of %d outputs differ in the last bits (max relative %.2g)\n",
+                    fmt == 1 ? "fp16" : "nvfp4", differ, checked, maxrel);
+        if (maxrel > 1e-3) { std::fprintf(stderr, "FAIL qsa_v3_gate_epilogue: the fused and separate gates differ by more than rounding\n"); std::exit(1); }
+    }
 #else
     (void) rng;
 #endif
@@ -3529,6 +3656,7 @@ int main(int argc, char** argv) {
     test_qsa_kernels(rng);
     test_qsa_g8_bits(rng);
     test_hk_translate_bits(rng);
+    test_qsa_v3_gate_epilogue(rng);
     test_qsa_score_bits(rng);
     test_qsa_topk_bits(rng);
     test_gdn_sigmoid(rng);
