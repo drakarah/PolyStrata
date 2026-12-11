@@ -2458,10 +2458,22 @@ void Qwen4::ple_read_ahead(int32_t token, int64_t pos) {
 // row cache.  Only with the Direct reader and one sequence (read() has no co-reads then).
 
 bool Qwen4::qsa_gather_on() const {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
     return false;
 #else
-    return hostkv_on() && qsa_sel_cap_ > 0;
+    if (!hostkv_on() || qsa_sel_cap_ <= 0) return false;
+#if defined(STRATA_USE_HIP)
+    // the gather kernel is a warp a cell with 32-lane shuffles: a wave64 card keeps the per-token gather
+    if (qsa_warp_ == 0) {
+        int dev = 0;
+        cudaDeviceProp p{};
+        qsa_warp_ = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess ? p.warpSize : -1;
+        if (qsa_warp_ < 0) cudaGetLastError();
+    }
+    return qsa_warp_ == 32;
+#else
+    return true;
+#endif
 #endif
 }
 
@@ -3680,7 +3692,7 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
     const size_t f16_row = kv_stride * sizeof(uint16_t);
     const float* iq_base = idx_q ? idx_q : idx_q_;
     const float* pool_base = idx_pool ? idx_pool : CS.idx_pool;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // On the card (qsa_gather_on()): the read's staging arrays (qsa_gather_rows()) where they hold this call's cells
     bool gather = false;
     long long ring_lo = 0;
@@ -3751,7 +3763,7 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
                           score_, score_floats_, head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
             continue;
         }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (gather) {
             q4_qsa_gather(qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, m, qsa_stamp_, qsa_epoch_, ring_lo, ring, g_dev,
                           g_host, g_dst, g_sz, st_);

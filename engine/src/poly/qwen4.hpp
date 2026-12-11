@@ -614,7 +614,7 @@ private:
     void* h_qsa_v_ = nullptr;
     void* h_qsa_ks_ = nullptr;
     void* h_qsa_vs_ = nullptr;
-    // --kv-block-cache (CUDA): a prompt read's QSA layers past the VRAM ring (after --kv-block-stage-above's cut was
+    // --kv-block-cache (CUDA, and HIP on a 32-lane card): a prompt read's QSA layers past the VRAM ring (after --kv-block-stage-above's cut was
     // forced mid-prompt) gather the cells their tokens select, each once per layer and call, into staging arrays a row
     // a cell, from the ring where it still holds them and from pinned RAM through its device mapping, all on the card,
     // and attend a chunk of tokens at once.  The arrays are VRAM the expert cache lends the read (lend_map()).  A row
@@ -624,6 +624,7 @@ private:
     uint32_t* qsa_stamp_ = nullptr;
     uint32_t qsa_epoch_ = 0;
     bool qsa_gather_on() const;
+    mutable int qsa_warp_ = 0;   ///< HIP: the card's warp size (0 = not asked yet, -1 = unknown)
     size_t qsa_plane_bytes(int plane) const;
     size_t qsa_row_bytes() const { return qsa_plane_bytes(0) + qsa_plane_bytes(1) + qsa_plane_bytes(2) + qsa_plane_bytes(3); }
     bool qsa_host_rows(const CacheSlot& S) const { return S.h_k_codes || S.h_k_q4 || S.h_keys || S.h_k_nvfp4; }
