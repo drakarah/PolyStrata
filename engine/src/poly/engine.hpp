@@ -1527,6 +1527,9 @@ protected:
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram(bool allow_grow = true);
+    /// demote_kv(): on HIP a claimed pool holds the VRAM a cut gave back (the card and Windows count it as used already), and
+    /// mind_card_vram()'s pressure answer may not grow the expert cache into it: this does, as that function's own growth from the pool.
+    int grow_from_pool();
     size_t trim_card_kv(int64_t end);
     size_t release_card_kv();
     int64_t kv_rows_for(int64_t end) const;   ///< the rows cover() maps for `end`

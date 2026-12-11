@@ -3298,6 +3298,8 @@ void Engine::demote_kv(bool force) {
     if (freed)
         for (Engine* e = this; e; e = e->next_.get()) e->vram_limiter_.reset();
     if (freed) mind_vram();
+    if (freed && cached_experts() == had)
+        for (Engine* e = this; e; e = e->next_.get()) e->grow_from_pool();
     std::fprintf(stderr, "strata-poly: the attention cache is cut to its %d-row ring and the block cache at %lld tokens "
                          "(%.0f ms): %.2f GiB given back, the expert cache %d -> %d experts\n",
                  opt_.kv_resident - 4 * (opt_.kv_block_cache + opt_.kv_block_bypass), (long long) pos_,
@@ -4808,6 +4810,21 @@ void Engine::resize_card_cache(int mib) {
 // read as the release did; with half of it kept, 7% to 14% slower).  It gives back what another program took, its
 // least used experts, and takes VRAM that came free again for the most used experts it lacks.  Filled again
 // whole it went down with every program that held VRAM a moment, and never came back up.
+// The VRAM a cut gave back is in the pool, which HIP's runtime does not return to the card (ensure_vram_for_kv()): where the
+// pressure check answered with a shrink the experts got none of it.  The pool is allocated and counted already, so mapping
+// it into the expert cache needs no new VRAM; the same growth mind_card_vram() makes when it decides to grow.
+int Engine::grow_from_pool() {
+#if defined(STRATA_USE_HIP)
+    if (!exp_ || !pool_on_ || !pool_claimed_ || freeze_experts_) return 0;
+    OnCard here(device_, split_);
+    const size_t have = vpool_bytes(), slack = 2 * kv_step_bytes();
+    if (have < slack + (16u << 20)) return 0;
+    return grow_cache(have - slack);
+#else
+    return 0;
+#endif
+}
+
 bool Engine::mind_vram() {
     bool changed = false;
     for (Engine* e = this; e; e = e->next_.get()) changed = e->mind_card_vram() || changed;
