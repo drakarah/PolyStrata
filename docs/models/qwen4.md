@@ -334,7 +334,7 @@ whole again from RAM. Below N nothing differs from the default path.
 | Setting | Meaning |
 |---|---|
 | `--kv-block-cache [M]` | Turns the feature on. M is the size of the block cache: 4-cell blocks a layer (a multiple of 32, at least 1,024), default 4,096. Works with `--kv fp16` (the default), `q8_0`, `q4_0` and `nvfp4`. It has its own ring of 4,096 cells (45 MB), so it is **not combined with `--kv-resident`** (which keeps its meaning) **or with `--basinkv`**: either is refused at start-up. |
-| `--kv-block-stage-above N` | Read prompts with the whole cache in VRAM and cut it when a prompt ends at N tokens or more (default 1,024). `0`: never stage; the block cache is used from the start and the prompt is read through the older per-token gather, 250 to 570 tokens/s. This mode is **not bit-identical** to plain `--kv q8_0` (the 6K hash differs; the regression test holds the logits within 1e-3), as with `--kv-resident`'s streaming; the default (staged) mode is. |
+| `--kv-block-stage-above N` | Read prompts with the whole cache in VRAM and cut it when a prompt ends at N tokens or more (default 1,024). `0`: never stage; the block cache is used from the start and every prompt past the ring is read by the gather on the card, 1,240 to 1,425 tokens/s at 6K and 16K. With experts frozen and the default-on switches rolled back it gave the same output hash as plain in all four formats at 6K and 16K (1,000 tokens); the default (staged) mode is also checked at 6K and 3K. |
 
 `--kv-block-cache` is the setting to start from (add `--kv q8_0` for the format the tables below were measured with). After the cut VRAM holds the ring (45 MB), the block cache and
 its bypass (512 slots, fixed: about 200 MB with 4,096 blocks), and the indexer pool (1.3 KB a token). RAM: the pinned rows are
@@ -410,7 +410,7 @@ Prompt read, tokens/s:
   about 0.8 ms at 252K), and the blocks a token selects that the cache lacks grow from a handful to about 165.
 - **A bigger cache does not help**: with 4,096 and with 16,384 blocks a step misses about the same number of blocks (the
   misses are blocks that are new, not blocks that were evicted), so the 735 MB of the larger cache only takes VRAM from experts.
-- **With `--kv-block-stage-above 0`** the prompt read is 250 to 570 tokens/s: a 252K prompt takes 17 minutes instead of about 2.
+- **With `--kv-block-stage-above 0`** every prompt past the ring is read through the block cache's gather on the card (below): 1,240 to 1,425 tokens/s at 6K and 16K in the four formats (one run each; the per-token gather it replaced read 190 to 640). The output hashes equal plain's in the checks below.
 
 ### Other KV formats
 
@@ -421,13 +421,13 @@ The same RTX 4060 8 GB, UD-IQ4_XS, draft on, 1,024 generated tokens, one run per
 | `q8_0` (the tables above) | 160K | 70.4 (1,683 experts) | 74.0 |
 | | 252K | 62.3 (940) | 74.2 |
 | `fp16` | 160K | 56.2 (43%) | 71.2 (69%) |
-| | 252K | stops: not enough VRAM at 200,704 rows | 67.8 (76%), cut mid-prompt at 131,072 tokens |
+| | 252K | stops: not enough VRAM at 200,704 rows | 66.1 (75%), cut mid-prompt at 131,072 tokens |
 | `q4_0` | 160K | 64.0 (55%) | 79.4 (63%) |
-| | 252K | stops: not enough VRAM at 253,952 rows | 71.0 (76%), cut mid-prompt at 196,608 tokens |
+| | 252K | stops: not enough VRAM at 253,952 rows | 73.1 (78%), cut mid-prompt at 196,608 tokens |
 | `nvfp4` | 160K | 79.1 (72%) | 77.2 (81%) |
 | | 252K | 71.0 (69%) | 76.2 (80%) |
 
-Prompt read is the same with and without the cache wherever the cache is whole while the prompt is read (1,895 to 1,954 tokens/s at 160K). Where a prompt does not fit, the cache is cut mid-prompt and the rest is read through the per-token gather: `fp16` at 252K read at 275 tokens/s overall and `q4_0` at 805. `fp16` gains the most (27% at 160K), `nvfp4` the least (its cache is small enough that plain keeps most experts at 160K; the 2% difference there is inside the run-to-run spread). The two 252K cells with the cache were cut mid-prompt (the card could not map more of the whole cache) and the cut gave 2.4 GiB (`fp16`) and 3.0 GiB (`q4_0`) back to the expert cache (0 to 1,943 and 0 to 1,844 experts). A first `q4_0` run at 252K gave 52.4 tokens/s and 39% of experts: its cut took 41 ms, inside the 120 ms window of the VRAM poll limiter, so the poll that hands the freed VRAM to the experts was skipped and the cache stayed at 0 experts; `demote_kv()` now resets the limiter when it frees memory (found by reproducing the cut at 160K with a larger `--vram-reserve-mib`).
+Prompt read is the same with and without the cache wherever the cache is whole while the prompt is read (1,895 to 1,954 tokens/s at 160K). Where a prompt does not fit, the cache is cut mid-prompt and the rest is read by the gather on the card (below): at 252K `fp16` reads at 1,613 tokens/s overall and `q4_0` at 1,848 (the per-token gather this replaced: 277 and 817). `fp16` is what the cache makes possible on this card at long contexts: plain `fp16` reads 160K at 56.2 tokens/s with 43% of the experts and stops at 252K, with the cache it runs both (71.2 and 66.1 tokens/s), at the price of about 5% (160K) to 11% (252K) of `q8_0`'s decode speed (74.0 and 74.2) and twice the pinned RAM (20.5 KB a token against 10.9). `fp16` gains the most (27% at 160K), `nvfp4` the least (its cache is small enough that plain keeps most experts at 160K; the 2% difference there is inside the run-to-run spread). The two 252K cells with the cache were cut mid-prompt (the card could not map more of the whole cache) and the cut gave 2.4 GiB (`fp16`) and 3.0 GiB (`q4_0`) back to the expert cache (0 to 1,943 and 0 to 1,844 experts). A first `q4_0` run at 252K gave 52.4 tokens/s and 39% of experts: its cut took 41 ms, inside the 120 ms window of the VRAM poll limiter, so the poll that hands the freed VRAM to the experts was skipped and the cache stayed at 0 experts; `demote_kv()` now resets the limiter when it frees memory (found by reproducing the cut at 160K with a larger `--vram-reserve-mib`).
 
 ### On HIP
 
@@ -476,6 +476,8 @@ under the OS's budget for the process). Decode, tokens/s, and prompt read, token
 - `poly_qwen4_test`: `hk_translate_bits` for each format (one and four query rows, a stream and a replayed graph, the fused v3 kernel on and
   off), `hk_q4_store` (the recorded Q4_0 step against `dequant_q4_to_q8`), and a measurement of the v3 gate epilogue against a separate gate on a plain
   cache (about 19% of outputs differ in the last bit, which is why the engine-level checks roll the switch back).
+- `poly_qwen4_test` `qsa_gather`: the prompt read's gather puts each selected cell's bytes in the row of its own number, from the ring or from pinned RAM, for the Q8_0, Q4_0-in-RAM (against `dequant_q4_to_q8`) and K-and-V-alone layouts, and writes no other row (100 random calls each).
+- The gather against plain, experts frozen, switches rolled back, `--kv-block-stage-above 0`, 1,000 tokens: the same output hash as plain `--kv <format>` for `fp16`, `q8_0`, `q4_0` and `nvfp4` at a 6K and a 16K prompt (RTX 4060; the gather is CUDA only).
 - On an RX 5700 XT (HIP, gfx1010): the same `poly_qwen4_test` kernel checks pass for the `q8_0`, `fp16`, `nvfp4` and `q4_0` layouts and for `hk_q4_store`
   (the test's one failure there, `q4_moe_combine_gr_write` at 1.19e-07, is not from this change). Engine-level HIP runs of the new formats were not done.
 - The default path with the new settings off: the same tokens as the previous commit (1,500 tokens, experts frozen).
@@ -500,13 +502,12 @@ matters most; use this where every selected block must be exact. The quality los
   on, the plain path's fused attention epilogue and the cut path's separate gate round differently in the last bit.
   Other KV formats (`int8`, `fp8`) are refused.
 - **A prompt that does not fit VRAM whole.** A prompt is read with the whole cache in VRAM; where the card cannot map more of it
-  the cache is cut there and the rest of the prompt is read from the cut cache through the per-token gather (about 220
-  tokens/s). Plain `--kv q8_0` stops with "not enough VRAM to grow the attention cache" at that point. Measured on the RTX 4060
+  the cache is cut there and the rest of the prompt is read from the cut cache by the gather on the card (about 1,600
+  tokens/s overall at 252K and 510K). Plain `--kv q8_0` stops with "not enough VRAM to grow the attention cache" at that point. Measured on the RTX 4060
   with a 510,375-token prompt (`--max-context 524288`, 512 tokens generated): the cut at 262,144 tokens (the first prompt read
-  that needs the next ~65K rows asks for 836 MiB with 804 MiB free), then the prompt read at 418 tokens/s overall with 4,096
-  blocks (407 with 16,384) and decode at 61.6 tokens/s with 4,096 blocks (52.0 with 16,384); BasinKV on the same prompt: 272
-  tokens/s and 61.0 tokens/s. A prompt read that keeps the rows in RAM from the first token, at the speed of the staged
-  read, is not part of this change.
+  that needs the next ~65K rows asks for 836 MiB with 804 MiB free), then the prompt read at 1,618 tokens/s overall with 4,096
+  blocks (before the gather on the card: 418, and 407 with 16,384) and decode at 60.9 tokens/s (61.6 before; 52.0 with 16,384 blocks); BasinKV on the same prompt: 272
+  tokens/s and 61.0 tokens/s. The gather's staging rows are VRAM the expert cache lends the read and gives back when it ends (CUDA only; HIP and SYCL keep the per-token gather).
 
 - The cut is made once, when a prompt ends: a long decode keeps the ring and cache it started with, and a conversation that
   continues with a large new prompt maps the cache whole again first (a context that does not fit VRAM is the case above).

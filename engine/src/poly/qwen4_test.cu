@@ -420,6 +420,138 @@ void test_qsa_kernels(std::mt19937& rng) {
     std::printf("PASS qsa_kernels (cross-batch pool>16, score, radix top-k, split+batch sparse GQA)\n");
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+// The prompt read's gather (q4_qsa_gather) against the bytes each selected cell holds, for each row layout the engine
+// uses: Q8_0 codes and scales, Q4_0 rows in RAM written as Q8_0 (against dequant_q4_to_q8() on the same rows), and K and V
+// alone (FP16, NVFP4).  Every selected cell lands in the row of its own number, from the ring where the ring still holds
+// it and from pinned RAM (through its device mapping) where not, once for all the tokens that select it; no other row
+// is written.
+void test_qsa_gather(std::mt19937& rng) {
+    const int N = 4096, R = 512, CAP = 32, MAXT = 4, CALLS = 100, HOT = 20, n = 128;
+    const int q4row = n / 32 * 18;
+    struct Layout { const char* name; KvRowSize sz; };
+    const Layout layouts[] = {{"Q8_0", {{n, n / 32 * 2, n, n / 32 * 2}, 0}},
+                              {"Q4_0 RAM rows", {{n, n / 32 * 2, n, n / 32 * 2}, q4row}},
+                              {"K and V alone", {{2 * n, 0, 2 * n, 0}, 0}}};
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (const Layout& L : layouts) {
+        const KvRowSize& sz = L.sz;
+        std::vector<uint8_t> exp[4];   // the bytes each cell holds, by plane
+        KvRows host, dev, big;
+        std::vector<void*> to_free_host, to_free_dev;
+        auto dalloc = [&](size_t bytes) { void* p = nullptr; ck(cudaMalloc(&p, std::max<size_t>(bytes, 1)), "m"); to_free_dev.push_back(p); return (uint8_t*) p; };
+        auto halloc = [&](size_t bytes, const uint8_t** devp) {
+            void* p = nullptr;
+            ck(cudaHostAlloc(&p, bytes, cudaHostAllocMapped), "host alloc");
+            to_free_host.push_back(p);
+            void* d = nullptr;
+            ck(cudaHostGetDevicePointer(&d, p, 0), "host map");
+            *devp = (const uint8_t*) d;
+            return (uint8_t*) p;
+        };
+        if (sz.q4 > 0) {
+            for (int h = 0; h < 4; h += 2) {
+                uint8_t* q = halloc((size_t) N * sz.q4, &host.p[h]);
+                for (size_t i = 0; i < (size_t) N * sz.q4; ++i) q[i] = (uint8_t) byte(rng);
+                uint8_t* d_q4 = dalloc((size_t) N * sz.q4);
+                uint8_t* d_c = dalloc((size_t) N * sz.rb[h]);
+                uint8_t* d_s = dalloc((size_t) N * sz.rb[h + 1]);
+                ck(cudaMemcpy(d_q4, q, (size_t) N * sz.q4, cudaMemcpyHostToDevice), "c");
+                dequant_q4_to_q8((const block_q4_0*) d_q4, (int8_t*) d_c, (uint16_t*) d_s, n, N, nullptr);
+                ck(cudaDeviceSynchronize(), "dequant");
+                exp[h].resize((size_t) N * sz.rb[h]);
+                exp[h + 1].resize((size_t) N * sz.rb[h + 1]);
+                ck(cudaMemcpy(exp[h].data(), d_c, exp[h].size(), cudaMemcpyDeviceToHost), "c");
+                ck(cudaMemcpy(exp[h + 1].data(), d_s, exp[h + 1].size(), cudaMemcpyDeviceToHost), "c");
+            }
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                if (sz.rb[i] == 0) continue;
+                exp[i].resize((size_t) N * sz.rb[i]);
+                for (uint8_t& b : exp[i]) b = (uint8_t) byte(rng);
+                uint8_t* h = halloc(exp[i].size(), &host.p[i]);
+                std::memcpy(h, exp[i].data(), exp[i].size());
+            }
+        }
+        for (int i = 0; i < 4; ++i)
+            if (sz.rb[i] != 0) dev.p[i] = dalloc((size_t) R * sz.rb[i]);
+        int32_t* d_ids = (int32_t*) dalloc((size_t) MAXT * CAP * 4);
+        int32_t* d_cnt = (int32_t*) dalloc(MAXT * 4);
+        uint32_t* d_stamp = (uint32_t*) dalloc((size_t) N * 4);
+        ck(cudaMemset(d_stamp, 0, (size_t) N * 4), "z");
+        std::vector<int> hot(HOT);
+        for (int& c : hot) c = (int) (rng() % 1500);
+        long long ring_lo = 2000, checked = 0, from_ring = 0, from_ram = 0;
+        uint32_t epoch = 0;
+        for (int call = 0; call < CALLS; ++call) {
+            ring_lo = std::min<long long>(ring_lo + (long long) (rng() % 4), N - R);
+            for (int i = 0; i < 4; ++i) {   // the ring: cell c at row c % R for the cells from ring_lo on
+                if (sz.rb[i] == 0) continue;
+                const long long first = ring_lo % R, n1 = R - first;
+                ck(cudaMemcpy((uint8_t*) dev.p[i] + first * sz.rb[i], exp[i].data() + ring_lo * sz.rb[i],
+                              (size_t) n1 * sz.rb[i], cudaMemcpyHostToDevice), "ring");
+                if (first > 0)
+                    ck(cudaMemcpy((uint8_t*) dev.p[i], exp[i].data() + (ring_lo + n1) * sz.rb[i], (size_t) first * sz.rb[i],
+                                  cudaMemcpyHostToDevice), "ring");
+                big.p[i] = big.p[i] ? big.p[i] : dalloc((size_t) N * sz.rb[i]);
+                ck(cudaMemset((void*) big.p[i], 0xa5, (size_t) N * sz.rb[i]), "z");
+            }
+            const int g = 1 + (int) (rng() % MAXT);
+            std::vector<int32_t> ids((size_t) MAXT * CAP, 0), cnt(MAXT, 0);
+            std::vector<char> picked((size_t) N, 0);
+            for (int t = 0; t < g; ++t) {   // overlapping tokens: some of each from a shared set, some from the ring
+                std::vector<int32_t> sel;
+                const int want = 1 + (int) (rng() % CAP);
+                while ((int) sel.size() < want) {
+                    const int r = (int) (rng() % 100);
+                    const int c = r < 50 ? hot[rng() % HOT] : r < 80 ? (int) (rng() % ring_lo) : (int) (ring_lo + rng() % R);
+                    if (std::find(sel.begin(), sel.end(), c) == sel.end()) sel.push_back(c);
+                }
+                cnt[(size_t) t] = want;
+                for (int j = 0; j < want; ++j) picked[(size_t) (ids[(size_t) t * CAP + j] = sel[(size_t) j])] = 1;
+            }
+            ck(cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_cnt, cnt.data(), cnt.size() * 4, cudaMemcpyHostToDevice), "c");
+            q4_qsa_gather(d_ids, CAP, d_cnt, g, d_stamp, ++epoch, ring_lo, R, dev, host, big, sz, nullptr);
+            ck(cudaDeviceSynchronize(), "q4_qsa_gather");
+            std::vector<uint8_t> got[4];
+            for (int i = 0; i < 4; ++i) {
+                if (sz.rb[i] == 0) continue;
+                got[i].resize((size_t) N * sz.rb[i]);
+                ck(cudaMemcpy(got[i].data(), big.p[i], got[i].size(), cudaMemcpyDeviceToHost), "fetch");
+            }
+            for (int c = 0; c < N; ++c)
+                for (int i = 0; i < 4; ++i) {
+                    if (sz.rb[i] == 0) continue;
+                    const uint8_t* gp = got[i].data() + (size_t) c * sz.rb[i];
+                    if (picked[(size_t) c]) {
+                        if (std::memcmp(gp, exp[i].data() + (size_t) c * sz.rb[i], sz.rb[i]) != 0) {
+                            std::fprintf(stderr, "FAIL qsa_gather (%s): row %d plane %d is not that cell's bytes\n", L.name, c, i);
+                            std::exit(1);
+                        }
+                    } else {
+                        for (int b = 0; b < sz.rb[i]; ++b)
+                            if (gp[b] != 0xa5) {
+                                std::fprintf(stderr, "FAIL qsa_gather (%s): row %d was written but not selected\n", L.name, c);
+                                std::exit(1);
+                            }
+                    }
+                }
+            for (int c = 0; c < N; ++c)
+                if (picked[(size_t) c]) ++checked, (c >= ring_lo ? from_ring : from_ram)++;
+        }
+        if (from_ring == 0 || from_ram == 0) {
+            std::fprintf(stderr, "FAIL qsa_gather (%s): a source was not exercised (ring %lld, RAM %lld)\n", L.name, from_ring, from_ram);
+            std::exit(1);
+        }
+        std::printf("PASS qsa_gather (%s: %lld cells the bytes they hold: %lld from the ring, %lld from pinned RAM)\n", L.name,
+                    checked, from_ring, from_ram);
+        for (void* p : to_free_dev) ck(cudaFree(p), "free");
+        for (void* p : to_free_host) ck(cudaFreeHost(p), "free host");
+    }
+}
+#endif
+
 // The tiled prompt scoring kernel against the warp-per-block one, bit for bit: idx_dim 128, 1 to 4 heads, 16 to 300
 // rows, block counts that are not a multiple of the tile, rows whose visible blocks end inside a tile (-INFINITY).
 void test_qsa_score_bits(std::mt19937& rng) {
@@ -3748,6 +3880,9 @@ int main(int argc, char** argv) {
     test_qsa_v3_gate_epilogue(rng);
     test_qsa_score_bits(rng);
     test_qsa_topk_bits(rng);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    test_qsa_gather(rng);
+#endif
     test_gdn_sigmoid(rng);
     test_gdn_decode_fused(rng, st);
 #if !defined(STRATA_GPU_METAL)
