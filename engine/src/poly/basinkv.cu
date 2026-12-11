@@ -1683,36 +1683,38 @@ __global__ void prefill_seal_full_blocks_kernel(
     if (bi >= n_blks || h >= H_kv) return;
 
     const int32_t blk     = blk0 + bi;
-    const int32_t cpu_blk = cpu_blk0 + bi;
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
     const int32_t D = (D_CONST > 0) ? D_CONST : D_runtime;
     const int64_t in_tok_stride = static_cast<int64_t>(H_kv) * D;
     const int64_t in_blk_base = static_cast<int64_t>(in_tok_offset + bi * B) * in_tok_stride + static_cast<int64_t>(h) * D;
-    const int64_t dst_blk_idx = static_cast<int64_t>(h) * cpu_M + cpu_blk;
-    float* sk_ptr = cpu_sk + dst_blk_idx * B;
-    float* sv_ptr = cpu_sv + dst_blk_idx * B;
 
-    // 1) Quantize each token in block -> host KV (matches FP16-rounded values for exact parity with hot slab)
-    if constexpr (WHT4) {
-        constexpr int32_t DH = D_CONST / 2;
-        uint8_t* dk = reinterpret_cast<uint8_t*>(cpu_k) + dst_blk_idx * (static_cast<int64_t>(B) * DH);
-        uint8_t* dv = reinterpret_cast<uint8_t*>(cpu_v) + dst_blk_idx * (static_cast<int64_t>(B) * DH);
-        for (int32_t t = warp_id; t < B; t += 8) {
-            const float* tk = k_in + in_blk_base + static_cast<int64_t>(t) * in_tok_stride;
-            const float* tv = v_in + in_blk_base + static_cast<int64_t>(t) * in_tok_stride;
-            quantize_vec_wht4_warp<float, D_CONST>(tk, wht_signs, dk + static_cast<int64_t>(t) * DH, sk_ptr + t, lane);
-            quantize_vec_wht4_warp<float, D_CONST>(tv, wht_signs, dv + static_cast<int64_t>(t) * DH, sv_ptr + t, lane);
-        }
-    } else {
-        int8_t* dk = cpu_k + dst_blk_idx * (static_cast<int64_t>(B) * D);
-        int8_t* dv = cpu_v + dst_blk_idx * (static_cast<int64_t>(B) * D);
-        for (int32_t t = warp_id; t < B; t += 8) {
-            const float* tk = k_in + in_blk_base + static_cast<int64_t>(t) * in_tok_stride;
-            const float* tv = v_in + in_blk_base + static_cast<int64_t>(t) * in_tok_stride;
-            quantize_token_int8_warp<float>(tk, tv, dk + static_cast<int64_t>(t) * D, dv + static_cast<int64_t>(t) * D,
-                                            sk_ptr + t, sv_ptr + t, D, lane);
+    // 1) Quantize each token in block -> host KV (skipped when cpu_k == nullptr for index-only rebuild)
+    if (cpu_k != nullptr) {
+        const int32_t cpu_blk = cpu_blk0 + bi;
+        const int64_t dst_blk_idx = static_cast<int64_t>(h) * cpu_M + cpu_blk;
+        float* sk_ptr = cpu_sk + dst_blk_idx * B;
+        float* sv_ptr = cpu_sv + dst_blk_idx * B;
+        if constexpr (WHT4) {
+            constexpr int32_t DH = D_CONST / 2;
+            uint8_t* dk = reinterpret_cast<uint8_t*>(cpu_k) + dst_blk_idx * (static_cast<int64_t>(B) * DH);
+            uint8_t* dv = reinterpret_cast<uint8_t*>(cpu_v) + dst_blk_idx * (static_cast<int64_t>(B) * DH);
+            for (int32_t t = warp_id; t < B; t += 8) {
+                const float* tk = k_in + in_blk_base + static_cast<int64_t>(t) * in_tok_stride;
+                const float* tv = v_in + in_blk_base + static_cast<int64_t>(t) * in_tok_stride;
+                quantize_vec_wht4_warp<float, D_CONST>(tk, wht_signs, dk + static_cast<int64_t>(t) * DH, sk_ptr + t, lane);
+                quantize_vec_wht4_warp<float, D_CONST>(tv, wht_signs, dv + static_cast<int64_t>(t) * DH, sv_ptr + t, lane);
+            }
+        } else {
+            int8_t* dk = cpu_k + dst_blk_idx * (static_cast<int64_t>(B) * D);
+            int8_t* dv = cpu_v + dst_blk_idx * (static_cast<int64_t>(B) * D);
+            for (int32_t t = warp_id; t < B; t += 8) {
+                const float* tk = k_in + in_blk_base + static_cast<int64_t>(t) * in_tok_stride;
+                const float* tv = v_in + in_blk_base + static_cast<int64_t>(t) * in_tok_stride;
+                quantize_token_int8_warp<float>(tk, tv, dk + static_cast<int64_t>(t) * D, dv + static_cast<int64_t>(t) * D,
+                                                sk_ptr + t, sv_ptr + t, D, lane);
+            }
         }
     }
 
@@ -1957,11 +1959,116 @@ __global__ void materialize_range_wht4_kernel(
     }
 }
 
+// Build canonical BasinKV page tables (gpu_to_cpu, cpu_to_gpu, last_selected_step) directly on the GPU
+// (1 block of 256 threads per KV head) and mark which resident slots actually need host-KV decompression.
+__global__ void rebuild_page_table_uva_kernel(
+    int32_t* __restrict__ gpu_to_cpu,
+    int32_t* __restrict__ cpu_to_gpu,
+    int64_t* __restrict__ last_selected_step,
+    int32_t* __restrict__ old_g2c_tmp,
+    uint8_t* __restrict__ reseed_dirty,
+    int32_t H_kv, int32_t W, int32_t M, int32_t B,
+    int32_t sink, int32_t local, int32_t lstart, int32_t tslot,
+    int32_t old_seq_len, int32_t new_seq_len, int64_t step,
+    bool preserve_sparse, bool allow_diff_skip
+) {
+    const int32_t h = static_cast<int32_t>(blockIdx.x);
+    if (h >= H_kv) return;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+    int32_t* g_row     = gpu_to_cpu + static_cast<int64_t>(h) * W;
+    int32_t* c_row     = cpu_to_gpu + static_cast<int64_t>(h) * M;
+    int64_t* lrs_row   = last_selected_step + static_cast<int64_t>(h) * W;
+    int32_t* old_g     = old_g2c_tmp + static_cast<int64_t>(h) * W;
+    uint8_t* dirty_row = reseed_dirty + static_cast<int64_t>(h) * W;
+
+    for (int32_t s = tid; s < W; s += static_cast<int32_t>(blockDim.x)) {
+        old_g[s]   = g_row[s];
+        g_row[s]   = -1;
+        lrs_row[s] = step;
+    }
+    for (int32_t b = tid; b < M; b += static_cast<int32_t>(blockDim.x)) {
+        c_row[b] = -1;
+    }
+    __syncthreads();
+
+    const int32_t full_blks = new_seq_len / B;
+    const int32_t n_blks    = (new_seq_len + B - 1) / B;
+    const int32_t last_blk  = (new_seq_len > 0) ? ((new_seq_len - 1) / B) : -1;
+
+    if (new_seq_len > 0) {
+        if (new_seq_len <= W * B) {
+            for (int32_t b = tid; b < n_blks; b += static_cast<int32_t>(blockDim.x)) {
+                g_row[b] = b;
+                c_row[b] = b;
+            }
+            __syncthreads();
+            for (int32_t s = tid; s < W; s += static_cast<int32_t>(blockDim.x)) {
+                dirty_row[s] = (s < full_blks) ? 1u : 0u;
+            }
+            return;
+        }
+
+        const int32_t ring_start_blk = last_blk - (local - 1);
+        for (int32_t b = tid; b < sink; b += static_cast<int32_t>(blockDim.x)) {
+            g_row[b] = b;
+            c_row[b] = b;
+        }
+        const int32_t ring_cnt = last_blk - ring_start_blk;
+        for (int32_t i = tid; i < ring_cnt; i += static_cast<int32_t>(blockDim.x)) {
+            const int32_t b  = ring_start_blk + i;
+            const int32_t rs = canonical_ring_slot(b, lstart, local);
+            g_row[rs] = b;
+            c_row[b]  = rs;
+        }
+        if (tid == 0) {
+            g_row[tslot]    = last_blk;
+            c_row[last_blk] = tslot;
+        }
+        __syncthreads();
+
+        // Thread 0 performs exact sequential sparse preservation + most-recent eligible backfill (<= 2048 slots)
+        if (tid == 0) {
+            if (preserve_sparse && old_seq_len > W * B) {
+                for (int32_t s = sink; s < lstart; ++s) {
+                    const int32_t b = old_g[s];
+                    if (b >= sink && b < ring_start_blk && c_row[b] < 0) {
+                        g_row[s] = b;
+                        c_row[b] = s;
+                    }
+                }
+            }
+            int32_t cand = ring_start_blk - 1;
+            for (int32_t s = sink; s < lstart; ++s) {
+                if (g_row[s] >= 0) continue;
+                while (cand >= sink && c_row[cand] >= 0) --cand;
+                if (cand >= sink) {
+                    g_row[s]    = cand;
+                    c_row[cand] = s;
+                    --cand;
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int32_t s = tid; s < W; s += static_cast<int32_t>(blockDim.x)) {
+            const int32_t b = g_row[s];
+            const bool valid_full = (b >= 0 && b < full_blks);
+            const bool unchanged  = allow_diff_skip && (old_seq_len > W * B) && (s < lstart) && (old_g[s] == b);
+            dirty_row[s] = (valid_full && !unchanged) ? 1u : 0u;
+        }
+    } else {
+        for (int32_t s = tid; s < W; s += static_cast<int32_t>(blockDim.x)) {
+            dirty_row[s] = 0u;
+        }
+    }
+}
+
 // Re-seed hot slab from host KV according to `gpu_to_cpu[H_kv, W]` (for truncate / prefill / import)
 __global__ void reseed_hot_from_host_int8_kernel(
     const int8_t* __restrict__ cpu_k, const int8_t* __restrict__ cpu_v,
     const float* __restrict__ cpu_sk, const float* __restrict__ cpu_sv,
-    const int32_t* __restrict__ gpu_to_cpu,
+    const int32_t* __restrict__ gpu_to_cpu, const uint8_t* __restrict__ reseed_dirty,
     half* __restrict__ hot_k, half* __restrict__ hot_v,
     int32_t H_kv, int32_t M, int32_t W, int32_t B, int32_t D,
     int32_t flushed_blks
@@ -1969,7 +2076,9 @@ __global__ void reseed_hot_from_host_int8_kernel(
     const int32_t slot = static_cast<int32_t>(blockIdx.x);
     const int32_t h    = static_cast<int32_t>(blockIdx.y);
     if (slot >= W || h >= H_kv) return;
-    const int32_t blk = gpu_to_cpu[static_cast<int64_t>(h) * W + slot];
+    const int64_t hw = static_cast<int64_t>(h) * W + slot;
+    if (reseed_dirty != nullptr && reseed_dirty[hw] == 0u) return;
+    const int32_t blk = gpu_to_cpu[hw];
     if (blk < 0 || blk >= flushed_blks) return;
 
     const int64_t blk_elems = static_cast<int64_t>(B) * D;
@@ -1996,13 +2105,16 @@ __global__ void reseed_hot_from_host_wht4_kernel(
     const int8_t* __restrict__ cpu_k, const int8_t* __restrict__ cpu_v,
     const float* __restrict__ cpu_sk, const float* __restrict__ cpu_sv,
     const float* __restrict__ signs, const int32_t* __restrict__ gpu_to_cpu,
+    const uint8_t* __restrict__ reseed_dirty,
     half* __restrict__ hot_k, half* __restrict__ hot_v,
     int32_t H_kv, int32_t M, int32_t W, int32_t B, int32_t flushed_blks
 ) {
     const int32_t slot = static_cast<int32_t>(blockIdx.x);
     const int32_t h    = static_cast<int32_t>(blockIdx.y);
     if (slot >= W || h >= H_kv) return;
-    const int32_t blk = gpu_to_cpu[static_cast<int64_t>(h) * W + slot];
+    const int64_t hw = static_cast<int64_t>(h) * W + slot;
+    if (reseed_dirty != nullptr && reseed_dirty[hw] == 0u) return;
+    const int32_t blk = gpu_to_cpu[hw];
     if (blk < 0 || blk >= flushed_blks) return;
 
     constexpr int32_t DH = D_CONST / 2;
@@ -2083,6 +2195,8 @@ struct LayerState {
     int32_t*  gpu_to_cpu         = nullptr; // [H_kv, W]
     int32_t*  cpu_to_gpu         = nullptr; // [H_kv, M]
     int64_t*  last_selected_step = nullptr; // [H_kv, W]
+    int32_t*  old_g2c_tmp        = nullptr; // [H_kv, W] (UVA async page-table rebuild scratch)
+    uint8_t*  reseed_dirty       = nullptr; // [H_kv, W] (UVA differential hot-slab reseed mask)
     int32_t*  src_cpu_blocks     = nullptr; // [H_kv, C]
     int32_t*  dst_gpu_slots      = nullptr; // [H_kv, C]
     uint8_t*  admit_valid        = nullptr; // [H_kv, C]
@@ -2095,6 +2209,7 @@ struct LayerState {
 
     int32_t seq_len            = 0;
     int32_t flushed_blks       = 0;
+    int32_t host_valid_rows    = 0;
     int64_t step               = 0;
     bool    lookahead_pending  = false;
     bool    device_state_dirty = false;
@@ -2111,6 +2226,7 @@ struct BasinKvPool::Impl {
 
     cudaStream_t bg_stream          = nullptr;
     cudaEvent_t  capture_join_event = nullptr;
+    std::vector<float> h_wht_signs;
     float*       d_wht_signs        = nullptr; // [D]
     float*       shared_scores      = nullptr; // [H_kv, M]
 
@@ -2123,6 +2239,28 @@ struct BasinKvPool::Impl {
     int32_t* stage_s_dev  = nullptr;
     int32_t  stage_cap_blks = 0;
 
+    // Pinned host staging for batched dirty scalar D2H readback ([n_layers]).
+    int32_t* h_sync_seq_len   = nullptr;
+    int64_t* h_sync_step      = nullptr;
+
+    // Lazy reusable scratch buffer for export_rows_f16 / import_rows_f16 / pad_zeros_to
+    // (eliminates per-layer WDDM cudaMalloc/cudaFree synchronizations during conv-cache park/restore).
+    void*    io_scratch_dev   = nullptr;
+    size_t   io_scratch_bytes = 0;
+
+    void* ensure_io_scratch(size_t need) {
+        if (need <= io_scratch_bytes && io_scratch_dev != nullptr) return io_scratch_dev;
+        if (io_scratch_dev != nullptr) {
+            if (bg_stream) (void) cudaStreamSynchronize(bg_stream);
+            cudaFree(io_scratch_dev);
+            io_scratch_dev = nullptr;
+            io_scratch_bytes = 0;
+        }
+        bck(cudaMalloc(&io_scratch_dev, need), "BasinKV io_scratch_dev");
+        io_scratch_bytes = need;
+        return io_scratch_dev;
+    }
+
     std::vector<LayerState> layers;
 
     void validate_layer(int32_t l) const {
@@ -2130,24 +2268,69 @@ struct BasinKvPool::Impl {
         if (l < 0 || l >= cfg.n_layers) throw std::out_of_range("BasinKV: layer index out of range");
     }
 
-    void sync_layer_if_dirty(int32_t l, cudaStream_t stream) {
-        LayerState& st = layers[static_cast<size_t>(l)];
-        if (!st.device_state_dirty) return;
-        if (stream) bck(cudaStreamSynchronize(stream), "sync_layer_if_dirty(main)");
-        if (bg_stream) bck(cudaStreamSynchronize(bg_stream), "sync_layer_if_dirty(bg)");
-        bck(cudaMemcpy(&st.seq_len, st.d_seq_len, sizeof(int32_t), cudaMemcpyDeviceToHost), "sync d_seq_len");
-        bck(cudaMemcpy(&st.step, st.d_step, sizeof(int64_t), cudaMemcpyDeviceToHost), "sync d_step");
+    bool any_dirty_layers() const noexcept {
+        for (const LayerState& st : layers) {
+            if (st.device_state_dirty) return true;
+        }
+        return false;
+    }
+
+    void commit_synced_scalars(LayerState& st, int32_t new_seq_len, int64_t new_step) const noexcept {
+        const int32_t prev_seq_len = st.seq_len;
+        st.seq_len = new_seq_len;
+        st.step = new_step;
         if (st.seq_len <= 0) {
             st.flushed_blks = 0;
+            st.host_valid_rows = 0;
         } else {
             // Decode flushes block b-1 lazily when token b*B arrives, so after graph decode at seq_len,
             // blocks [0 .. (seq_len - 1) / B) are guaranteed flushed (while prefill may already have
             // flushed up to seq_len / B).
             const int32_t lazy_flushed = (st.seq_len - 1) / cfg.block_size;
             st.flushed_blks = std::min(st.seq_len / cfg.block_size, std::max(st.flushed_blks, lazy_flushed));
+            const int32_t min_valid = st.flushed_blks * cfg.block_size;
+            // Preserve imported open-tail host_valid_rows when a layer's seq_len did not change during graph replay.
+            st.host_valid_rows = (st.seq_len == prev_seq_len)
+                                     ? std::min(st.seq_len, std::max(st.host_valid_rows, min_valid))
+                                     : min_valid;
         }
         st.lookahead_pending = false;
         st.device_state_dirty = false;
+    }
+
+    void enqueue_dirty_scalar_copies(cudaStream_t stream) {
+        for (int32_t l = 0; l < cfg.n_layers; ++l) {
+            LayerState& st = layers[static_cast<size_t>(l)];
+            if (!st.device_state_dirty) continue;
+            if (st.lookahead_pending && st.ready_event) {
+                bck(cudaStreamWaitEvent(stream, st.ready_event, 0), "sync_all_if_dirty wait ready");
+            }
+            bck(cudaMemcpyAsync(&h_sync_seq_len[l], st.d_seq_len, sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
+                "sync_all_if_dirty d_seq_len");
+            bck(cudaMemcpyAsync(&h_sync_step[l], st.d_step, sizeof(int64_t), cudaMemcpyDeviceToHost, stream),
+                "sync_all_if_dirty d_step");
+        }
+    }
+
+    void finish_dirty_scalar_copies() noexcept {
+        for (int32_t l = 0; l < cfg.n_layers; ++l) {
+            LayerState& st = layers[static_cast<size_t>(l)];
+            if (!st.device_state_dirty) continue;
+            commit_synced_scalars(st, h_sync_seq_len[l], h_sync_step[l]);
+        }
+    }
+
+    void sync_all_if_dirty(cudaStream_t stream) {
+        if (!any_dirty_layers()) return;
+        enqueue_dirty_scalar_copies(stream);
+        bck(cudaStreamSynchronize(stream), "sync_all_if_dirty(main)");
+        if (bg_stream) bck(cudaStreamSynchronize(bg_stream), "sync_all_if_dirty(bg)");
+        finish_dirty_scalar_copies();
+    }
+
+    void sync_layer_if_dirty(int32_t l, cudaStream_t stream) {
+        if (!layers[static_cast<size_t>(l)].device_state_dirty) return;
+        sync_all_if_dirty(stream);
     }
 
     // If single-token decode left a completed block at `seq_len % B == 0` unflushed in the hot slab,
@@ -2162,6 +2345,7 @@ struct BasinKvPool::Impl {
         const int32_t slot = (st.seq_len <= W * B) ? blk : cfg.tail_slot();
         launch_seal_hot_slot(st, slot, blk, stream);
         st.flushed_blks = full_blks;
+        st.host_valid_rows = std::max(st.host_valid_rows, st.flushed_blks * B);
     }
 
     void launch_flush_rotate_seal(LayerState& st, int32_t cpu_M, int32_t cpu_dst_blk,
@@ -2368,7 +2552,8 @@ struct BasinKvPool::Impl {
     }
 
     void launch_seal_prefill_blocks(LayerState& st, const float* k_f32, const float* v_f32,
-                                    int32_t blk0, int32_t n_blks, int32_t in_tok_offset, cudaStream_t stream) {
+                                    int32_t blk0, int32_t n_blks, int32_t in_tok_offset, cudaStream_t stream,
+                                    bool write_host = true) {
         if (n_blks <= 0) return;
         const bool is_sphere = cfg.index_mode == BasinIndexMode::kSphereInt4;
         const bool is_wht4   = cfg.host_quant == BasinHostQuant::kWhtInt4;
@@ -2376,12 +2561,13 @@ struct BasinKvPool::Impl {
 
         auto dispatch = [&](int8_t* ck, int8_t* cv, float* csk, float* csv, int32_t cpu_M, int32_t b0, int32_t cb0, int32_t nb, int32_t ito) {
             const dim3 grid(static_cast<unsigned>(nb), static_cast<unsigned>(cfg.n_head_kv));
+            const float* v_arg = write_host ? v_f32 : nullptr;
             auto call = [&](auto td, auto ts, auto tw) {
                 constexpr int DC = decltype(td)::value;
                 constexpr bool SP = decltype(ts)::value;
                 constexpr bool W4 = decltype(tw)::value;
                 prefill_seal_full_blocks_kernel<DC, SP, W4><<<grid, 256, smem, stream>>>(
-                    k_f32, v_f32, ck, cv, csk, csv,
+                    k_f32, v_arg, ck, cv, csk, csv,
                     st.idx_k_min, st.idx_k_max, st.idx_smin, st.idx_smax,
                     d_wht_signs, st.sphere_packed, st.sphere_scale, st.sphere_radii,
                     cfg.n_head_kv, cfg.max_blocks(), cpu_M, cfg.block_size,
@@ -2408,7 +2594,10 @@ struct BasinKvPool::Impl {
             bck(cudaGetLastError(), "prefill_seal_full_blocks_kernel");
         };
 
-        if (use_uva) {
+        if (!write_host) {
+            dispatch(nullptr, nullptr, nullptr, nullptr,
+                     cfg.max_blocks(), blk0, blk0, n_blks, in_tok_offset);
+        } else if (use_uva) {
             dispatch(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
                      cfg.max_blocks(), blk0, blk0, n_blks, in_tok_offset);
         } else {
@@ -2497,7 +2686,8 @@ struct BasinKvPool::Impl {
     // `preserve_open_tail_from_slot`: if >= 0 and `new_seq_len % B != 0`, preserves open-tail tokens
     // `[0, new_seq_len % B)` already sitting in `hot_k/v[preserve_open_tail_from_slot]`.
     void rebuild_hot_slab_for_len(int32_t l, int32_t new_seq_len, bool preserve_sparse,
-                                  int32_t preserve_open_tail_from_slot, cudaStream_t stream) {
+                                  int32_t preserve_open_tail_from_slot, cudaStream_t stream,
+                                  bool allow_diff_skip = false) {
         LayerState& st = layers[static_cast<size_t>(l)];
         const int32_t H = cfg.n_head_kv;
         const int32_t W = cfg.resident_blocks();
@@ -2510,6 +2700,89 @@ struct BasinKvPool::Impl {
         const int32_t tslot  = cfg.tail_slot();
         const int32_t row_elems = H * D;
 
+        const int32_t full_blks  = new_seq_len / B;
+        const int32_t open_valid = new_seq_len % B;
+        const int32_t n_blks     = (new_seq_len + B - 1) / B;
+        const int32_t last_blk   = (new_seq_len > 0) ? ((new_seq_len - 1) / B) : -1;
+        const int32_t target_tail_slot = (new_seq_len <= W * B) ? last_blk : tslot;
+
+        // Fast zero-sync GPU path when UVA is active: zero cudaStreamSynchronize, zero D2H/H2D copies,
+        // zero host allocations, and differential reseed skipping unchanged resident [0, lstart) slots.
+        if (use_uva && st.old_g2c_tmp != nullptr && st.reseed_dirty != nullptr) {
+            if (open_valid > 0 && preserve_open_tail_from_slot >= 0 && target_tail_slot >= 0 &&
+                preserve_open_tail_from_slot != target_tail_slot) {
+                const size_t n_h = static_cast<size_t>(open_valid) * static_cast<size_t>(row_elems);
+                const size_t src_off = static_cast<size_t>(preserve_open_tail_from_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+                const size_t dst_off = static_cast<size_t>(target_tail_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+                bck(cudaMemcpyAsync(st.hot_k + dst_off, st.hot_k + src_off, n_h * sizeof(half), cudaMemcpyDeviceToDevice, stream), "move open tail k");
+                bck(cudaMemcpyAsync(st.hot_v + dst_off, st.hot_v + src_off, n_h * sizeof(half), cudaMemcpyDeviceToDevice, stream), "move open tail v");
+            }
+
+            rebuild_page_table_uva_kernel<<<static_cast<unsigned>(H), 256, 0, stream>>>(
+                st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                st.old_g2c_tmp, st.reseed_dirty,
+                H, W, M, B, sink, local, lstart, tslot,
+                st.seq_len, new_seq_len, st.step,
+                preserve_sparse, allow_diff_skip);
+            bck(cudaGetLastError(), "rebuild_page_table_uva_kernel");
+
+            if (full_blks > 0) {
+                const dim3 grid(static_cast<unsigned>(W), static_cast<unsigned>(H));
+                if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
+                    auto run = [&](auto td) {
+                        constexpr int DC = decltype(td)::value;
+                        reseed_hot_from_host_wht4_kernel<DC><<<grid, 256, 0, stream>>>(
+                            st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                            d_wht_signs, st.gpu_to_cpu, st.reseed_dirty, st.hot_k, st.hot_v, H, M, W, B, full_blks);
+                    };
+                    switch (D) {
+                        case 64:  run(std::integral_constant<int, 64>{});  break;
+                        case 128: run(std::integral_constant<int, 128>{}); break;
+                        case 192: run(std::integral_constant<int, 192>{}); break;
+                        case 256: run(std::integral_constant<int, 256>{}); break;
+                        case 320: run(std::integral_constant<int, 320>{}); break;
+                        case 512: run(std::integral_constant<int, 512>{}); break;
+                        default: throw std::invalid_argument("BasinKV: unsupported WHT-INT4 head_dim");
+                    }
+                } else {
+                    reseed_hot_from_host_int8_kernel<<<grid, 256, 0, stream>>>(
+                        st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                        st.gpu_to_cpu, st.reseed_dirty, st.hot_k, st.hot_v, H, M, W, B, D, full_blks);
+                }
+                bck(cudaGetLastError(), "reseed_hot_from_host_kernel(uva)");
+            }
+
+            if (open_valid > 0 && target_tail_slot >= 0) {
+                const int32_t rem = B - open_valid;
+                if (rem > 0) {
+                    const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
+                    zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, stream>>>(
+                        st.hot_k, st.hot_v, static_cast<int64_t>(target_tail_slot) * B + open_valid, rem, row_elems);
+                    bck(cudaGetLastError(), "zero_f16_rows_kernel");
+                }
+            }
+
+            if (st.tail_k_min != nullptr) {
+                const int32_t valid_in_last = (new_seq_len == 0) ? 0 : (open_valid > 0 ? open_valid : B);
+                const int32_t last_slot = (target_tail_slot >= 0) ? target_tail_slot : 0;
+                const int64_t tot = static_cast<int64_t>(H) * D;
+                recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, stream>>>(
+                    st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, last_slot, valid_in_last);
+                bck(cudaGetLastError(), "recompute_tail_extrema_kernel");
+            }
+
+            st.seq_len = new_seq_len;
+            st.flushed_blks = full_blks;
+            st.host_valid_rows = std::max(full_blks * B, std::min(st.host_valid_rows, new_seq_len));
+            const long long eff = new_seq_len > 0
+                ? ((new_seq_len - 1 < W * B) ? static_cast<long long>(new_seq_len - 1)
+                                             : static_cast<long long>((W - 1) * B + ((new_seq_len - 1) % B)))
+                : 0LL;
+            set_scalars_kernel<<<1, 1, 0, stream>>>(st.d_seq_len, st.seq_len, st.d_step, st.step, st.d_eff_pos, eff);
+            bck(cudaGetLastError(), "set_scalars_kernel(reseed_uva)");
+            return;
+        }
+
         // Read existing page table if preserving sparse hits across rollback/prefill
         std::vector<int32_t> old_g2c;
         if (preserve_sparse && new_seq_len > W * B) {
@@ -2518,13 +2791,6 @@ struct BasinKvPool::Impl {
                                 cudaMemcpyDeviceToHost, stream), "reseed read g2c");
             bck(cudaStreamSynchronize(stream), "reseed sync g2c");
         }
-
-        // Preserve unsealed open-tail tokens if they sit in a slot that might be overwritten
-        const int32_t full_blks  = new_seq_len / B;
-        const int32_t open_valid = new_seq_len % B;
-        const int32_t n_blks     = (new_seq_len + B - 1) / B;
-        const int32_t last_blk   = (new_seq_len > 0) ? ((new_seq_len - 1) / B) : -1;
-        const int32_t target_tail_slot = (new_seq_len <= W * B) ? last_blk : tslot;
 
         std::vector<uint16_t> saved_tail_k, saved_tail_v;
         if (open_valid > 0 && preserve_open_tail_from_slot >= 0) {
@@ -2611,7 +2877,7 @@ struct BasinKvPool::Impl {
                         constexpr int DC = decltype(td)::value;
                         reseed_hot_from_host_wht4_kernel<DC><<<grid, 256, 0, stream>>>(
                             st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
-                            d_wht_signs, st.gpu_to_cpu, st.hot_k, st.hot_v, H, M, W, B, full_blks);
+                            d_wht_signs, st.gpu_to_cpu, nullptr, st.hot_k, st.hot_v, H, M, W, B, full_blks);
                     };
                     switch (D) {
                         case 64:  run(std::integral_constant<int, 64>{});  break;
@@ -2625,7 +2891,7 @@ struct BasinKvPool::Impl {
                 } else {
                     reseed_hot_from_host_int8_kernel<<<grid, 256, 0, stream>>>(
                         st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
-                        st.gpu_to_cpu, st.hot_k, st.hot_v, H, M, W, B, D, full_blks);
+                        st.gpu_to_cpu, nullptr, st.hot_k, st.hot_v, H, M, W, B, D, full_blks);
                 }
                 bck(cudaGetLastError(), "reseed_hot_from_host_kernel");
             } else {
@@ -2714,12 +2980,97 @@ struct BasinKvPool::Impl {
 
         st.seq_len = new_seq_len;
         st.flushed_blks = full_blks;
+        st.host_valid_rows = std::max(full_blks * B, std::min(st.host_valid_rows, new_seq_len));
         const long long eff = new_seq_len > 0
             ? ((new_seq_len - 1 < W * B) ? static_cast<long long>(new_seq_len - 1)
                                          : static_cast<long long>((W - 1) * B + ((new_seq_len - 1) % B)))
             : 0LL;
         set_scalars_kernel<<<1, 1, 0, stream>>>(st.d_seq_len, st.seq_len, st.d_step, st.step, st.d_eff_pos, eff);
         bck(cudaGetLastError(), "set_scalars_kernel(reseed)");
+    }
+
+    void launch_materialize_raw(const int8_t* ck, const int8_t* cv, const float* csk, const float* csv,
+                                const half* hot_k, const half* hot_v,
+                                half* dst_k, half* dst_v,
+                                int32_t M_stride, int32_t row0, int32_t count,
+                                int32_t flushed_rows, int32_t tail_slot, cudaStream_t ms) {
+        const int32_t H = cfg.n_head_kv;
+        const int32_t B = cfg.block_size;
+        const int32_t D = cfg.head_dim;
+        if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
+            const int64_t items = static_cast<int64_t>(count) * H;
+            const unsigned grid = static_cast<unsigned>((items + 7) / 8);
+            auto run = [&](auto td) {
+                constexpr int DC = decltype(td)::value;
+                materialize_range_wht4_kernel<DC><<<grid, 256, 0, ms>>>(
+                    ck, cv, csk, csv, d_wht_signs,
+                    hot_k, hot_v, dst_k, dst_v,
+                    H, M_stride, B, row0, count, flushed_rows, tail_slot);
+            };
+            switch (D) {
+                case 64:  run(std::integral_constant<int, 64>{});  break;
+                case 128: run(std::integral_constant<int, 128>{}); break;
+                case 192: run(std::integral_constant<int, 192>{}); break;
+                case 256: run(std::integral_constant<int, 256>{}); break;
+                case 320: run(std::integral_constant<int, 320>{}); break;
+                case 512: run(std::integral_constant<int, 512>{}); break;
+                default: throw std::invalid_argument("BasinKV: unsupported WHT-INT4 head_dim");
+            }
+        } else {
+            const dim3 grid(static_cast<unsigned>(count), static_cast<unsigned>(H));
+            materialize_range_int8_kernel<<<grid, 128, 0, ms>>>(
+                ck, cv, csk, csv,
+                hot_k, hot_v, dst_k, dst_v,
+                H, M_stride, B, D, row0, count, flushed_rows, tail_slot);
+        }
+        bck(cudaGetLastError(), "materialize_range_kernel");
+    }
+
+    // Dequantize [row0, row0 + count) unconditionally from st.host_* (never reads st.hot_*).
+    void materialize_from_host_f16(const LayerState& st, int32_t row0, int32_t count,
+                                   half* dst_k_f16, half* dst_v_f16, cudaStream_t ms) {
+        if (count <= 0) return;
+        const int32_t H = cfg.n_head_kv;
+        const int32_t M = cfg.max_blocks();
+        const int32_t B = cfg.block_size;
+        const int32_t D = cfg.head_dim;
+        if (use_uva) {
+            launch_materialize_raw(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                                   nullptr, nullptr, dst_k_f16, dst_v_f16,
+                                   M, row0, count, row0 + count, 0, ms);
+        } else {
+            const int32_t row_end = row0 + count;
+            const int32_t b0 = row0 / B;
+            const int32_t b1 = (row_end + B - 1) / B;
+            const size_t  hd = static_cast<size_t>(cfg.host_kv_dim());
+            const size_t  be = static_cast<size_t>(B) * hd;
+            const int32_t max_tile = std::max<int32_t>(1, stage_cap_blks / H);
+            for (int32_t blk = b0; blk < b1; blk += max_tile) {
+                const int32_t nb = std::min(b1 - blk, max_tile);
+                for (int32_t h = 0; h < H; ++h) {
+                    const size_t src_off = static_cast<size_t>(h) * static_cast<size_t>(M) + static_cast<size_t>(blk);
+                    const size_t dst_off = static_cast<size_t>(h) * static_cast<size_t>(nb);
+                    bck(cudaMemcpyAsync(stage_k_dev + dst_off * be, st.host_k_i8 + src_off * be,
+                                        static_cast<size_t>(nb) * be, cudaMemcpyHostToDevice, ms), "non-uva mat_host k");
+                    bck(cudaMemcpyAsync(stage_v_dev + dst_off * be, st.host_v_i8 + src_off * be,
+                                        static_cast<size_t>(nb) * be, cudaMemcpyHostToDevice, ms), "non-uva mat_host v");
+                    bck(cudaMemcpyAsync(stage_sk_dev + dst_off * B, st.host_k_scale + src_off * B,
+                                        static_cast<size_t>(nb) * B * sizeof(float), cudaMemcpyHostToDevice, ms), "non-uva mat_host sk");
+                    bck(cudaMemcpyAsync(stage_sv_dev + dst_off * B, st.host_v_scale + src_off * B,
+                                        static_cast<size_t>(nb) * B * sizeof(float), cudaMemcpyHostToDevice, ms), "non-uva mat_host sv");
+                }
+                const int32_t tr0 = std::max(row0, blk * B);
+                const int32_t tr1 = std::min(row_end, (blk + nb) * B);
+                const int32_t tc  = tr1 - tr0;
+                const int32_t local_row0  = tr0 - blk * B;
+                const int64_t dst_row_off = static_cast<int64_t>(tr0 - row0) * H * D;
+                launch_materialize_raw(stage_k_dev, stage_v_dev, stage_sk_dev, stage_sv_dev,
+                                       nullptr, nullptr,
+                                       dst_k_f16 + dst_row_off, dst_v_f16 + dst_row_off,
+                                       nb, local_row0, tc, nb * B, 0, ms);
+                bck(cudaStreamSynchronize(ms), "non-uva mat_host sync");
+            }
+        }
     }
 };
 
@@ -2758,13 +3109,14 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
         bck(cudaMalloc(&impl_->shared_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "shared_scores");
 
         if (cfg.index_mode == BasinIndexMode::kSphereInt4 || cfg.host_quant == BasinHostQuant::kWhtInt4) {
-            std::vector<float> signs;
-            basinkv_generate_wht_signs(D, cfg.wht_seed, signs);
+            basinkv_generate_wht_signs(D, cfg.wht_seed, impl_->h_wht_signs);
             bck(cudaMalloc(&impl_->d_wht_signs, static_cast<size_t>(D) * sizeof(float)), "d_wht_signs");
-            bck(cudaMemcpy(impl_->d_wht_signs, signs.data(), static_cast<size_t>(D) * sizeof(float),
+            bck(cudaMemcpy(impl_->d_wht_signs, impl_->h_wht_signs.data(), static_cast<size_t>(D) * sizeof(float),
                            cudaMemcpyHostToDevice), "upload d_wht_signs");
         }
 
+        bck(cudaMallocHost(&impl_->h_sync_seq_len, static_cast<size_t>(L) * sizeof(int32_t)), "h_sync_seq_len");
+        bck(cudaMallocHost(&impl_->h_sync_step, static_cast<size_t>(L) * sizeof(int64_t)), "h_sync_step");
         impl_->layers.resize(static_cast<size_t>(L));
         const size_t hot_bytes = static_cast<size_t>(W) * B * Hk * D * sizeof(half);
         const size_t host_kv_bytes = static_cast<size_t>(Hk) * M * B * static_cast<size_t>(hd);
@@ -2841,6 +3193,10 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
             bck(cudaMalloc(&st.gpu_to_cpu,         static_cast<size_t>(Hk) * W * sizeof(int32_t)), "gpu_to_cpu");
             bck(cudaMalloc(&st.cpu_to_gpu,         static_cast<size_t>(Hk) * M * sizeof(int32_t)), "cpu_to_gpu");
             bck(cudaMalloc(&st.last_selected_step, static_cast<size_t>(Hk) * W * sizeof(int64_t)), "last_selected_step");
+            if (impl_->use_uva) {
+                bck(cudaMalloc(&st.old_g2c_tmp,  static_cast<size_t>(Hk) * W * sizeof(int32_t)), "old_g2c_tmp");
+                bck(cudaMalloc(&st.reseed_dirty, static_cast<size_t>(Hk) * W * sizeof(uint8_t)), "reseed_dirty");
+            }
             bck(cudaMalloc(&st.src_cpu_blocks,     static_cast<size_t>(Hk) * plan_cap * sizeof(int32_t)), "src_cpu_blocks");
             bck(cudaMalloc(&st.dst_gpu_slots,      static_cast<size_t>(Hk) * plan_cap * sizeof(int32_t)), "dst_gpu_slots");
             bck(cudaMalloc(&st.admit_valid,        static_cast<size_t>(Hk) * plan_cap * sizeof(uint8_t)), "admit_valid");
@@ -2899,6 +3255,8 @@ void BasinKvPool::destroy() {
         if (st.gpu_to_cpu) cudaFree(st.gpu_to_cpu);
         if (st.cpu_to_gpu) cudaFree(st.cpu_to_gpu);
         if (st.last_selected_step) cudaFree(st.last_selected_step);
+        if (st.old_g2c_tmp) cudaFree(st.old_g2c_tmp);
+        if (st.reseed_dirty) cudaFree(st.reseed_dirty);
         if (st.src_cpu_blocks) cudaFree(st.src_cpu_blocks);
         if (st.dst_gpu_slots) cudaFree(st.dst_gpu_slots);
         if (st.admit_valid) cudaFree(st.admit_valid);
@@ -2915,8 +3273,13 @@ void BasinKvPool::destroy() {
     if (impl_->stage_sv_dev) { cudaFree(impl_->stage_sv_dev); impl_->stage_sv_dev = nullptr; }
     if (impl_->stage_h_dev) { cudaFree(impl_->stage_h_dev); impl_->stage_h_dev = nullptr; }
     if (impl_->stage_s_dev) { cudaFree(impl_->stage_s_dev); impl_->stage_s_dev = nullptr; }
+    if (impl_->h_sync_seq_len) { cudaFreeHost(impl_->h_sync_seq_len); impl_->h_sync_seq_len = nullptr; }
+    if (impl_->h_sync_step) { cudaFreeHost(impl_->h_sync_step); impl_->h_sync_step = nullptr; }
+    if (impl_->io_scratch_dev) { cudaFree(impl_->io_scratch_dev); impl_->io_scratch_dev = nullptr; }
+    impl_->io_scratch_bytes = 0;
     if (impl_->shared_scores) { cudaFree(impl_->shared_scores); impl_->shared_scores = nullptr; }
     if (impl_->d_wht_signs) { cudaFree(impl_->d_wht_signs); impl_->d_wht_signs = nullptr; }
+    impl_->h_wht_signs.clear();
     if (impl_->capture_join_event) { cudaEventDestroy(impl_->capture_join_event); impl_->capture_join_event = nullptr; }
     if (impl_->bg_stream) { cudaStreamDestroy(impl_->bg_stream); impl_->bg_stream = nullptr; }
     impl_->bg_capture_stream.store(Impl::kNoCapture, std::memory_order_release);
@@ -2995,7 +3358,7 @@ void BasinKvPool::mark_device_state_dirty() noexcept {
 void BasinKvPool::sync_host_state(void* main_stream) {
     if (!impl_->initialized) return;
     ScopedDevice dev(impl_->cfg.device_id);
-    for (int32_t l = 0; l < impl_->cfg.n_layers; ++l) impl_->sync_layer_if_dirty(l, to_stream(main_stream));
+    impl_->sync_all_if_dirty(to_stream(main_stream));
 }
 
 void BasinKvPool::sync_background() {
@@ -3035,6 +3398,7 @@ void BasinKvPool::reset_layer(int32_t layer, void* main_stream) {
 
     st.seq_len = 0;
     st.flushed_blks = 0;
+    st.host_valid_rows = 0;
     st.step = 0;
     st.lookahead_pending = false;
     st.device_state_dirty = false;
@@ -3081,19 +3445,29 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
                 st.hot_k, st.hot_v, static_cast<int64_t>(new_full_blks) * B + new_open, rem, row_elems);
             bck(cudaGetLastError(), "truncate(short) zero tail");
         }
-        const int32_t n_blks = (new_seq_len + B - 1) / B;
-        std::vector<int32_t> g2c(static_cast<size_t>(H) * W, -1);
-        std::vector<int32_t> c2g(static_cast<size_t>(H) * M, -1);
-        std::vector<int64_t> lrs(static_cast<size_t>(H) * W, st.step);
-        for (int32_t h = 0; h < H; ++h) {
-            for (int32_t b = 0; b < n_blks; ++b) {
-                g2c[static_cast<size_t>(h) * W + b] = b;
-                c2g[static_cast<size_t>(h) * M + b] = b;
+        if (impl_->use_uva && st.old_g2c_tmp != nullptr && st.reseed_dirty != nullptr) {
+            rebuild_page_table_uva_kernel<<<static_cast<unsigned>(H), 256, 0, ms>>>(
+                st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                st.old_g2c_tmp, st.reseed_dirty,
+                H, W, M, B, impl_->cfg.sink_blocks, impl_->cfg.local_blocks,
+                impl_->cfg.local_slot_start(), impl_->cfg.tail_slot(),
+                st.seq_len, new_seq_len, st.step, false, false);
+            bck(cudaGetLastError(), "truncate(short) rebuild_page_table_uva");
+        } else {
+            const int32_t n_blks = (new_seq_len + B - 1) / B;
+            std::vector<int32_t> g2c(static_cast<size_t>(H) * W, -1);
+            std::vector<int32_t> c2g(static_cast<size_t>(H) * M, -1);
+            std::vector<int64_t> lrs(static_cast<size_t>(H) * W, st.step);
+            for (int32_t h = 0; h < H; ++h) {
+                for (int32_t b = 0; b < n_blks; ++b) {
+                    g2c[static_cast<size_t>(h) * W + b] = b;
+                    c2g[static_cast<size_t>(h) * M + b] = b;
+                }
             }
+            bck(cudaMemcpyAsync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "trunc short g2c");
+            bck(cudaMemcpyAsync(st.cpu_to_gpu, c2g.data(), c2g.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "trunc short c2g");
+            bck(cudaMemcpyAsync(st.last_selected_step, lrs.data(), lrs.size() * sizeof(int64_t), cudaMemcpyHostToDevice, ms), "trunc short lrs");
         }
-        bck(cudaMemcpyAsync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "trunc short g2c");
-        bck(cudaMemcpyAsync(st.cpu_to_gpu, c2g.data(), c2g.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "trunc short c2g");
-        bck(cudaMemcpyAsync(st.last_selected_step, lrs.data(), lrs.size() * sizeof(int64_t), cudaMemcpyHostToDevice, ms), "trunc short lrs");
         if (st.tail_k_min != nullptr) {
             const int32_t last_blk = (new_seq_len - 1) / B;
             const int32_t valid_in_last = new_open > 0 ? new_open : B;
@@ -3104,6 +3478,7 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
         }
         st.seq_len = new_seq_len;
         st.flushed_blks = new_full_blks;
+        st.host_valid_rows = std::max(new_full_blks * B, std::min(st.host_valid_rows, new_seq_len));
         set_scalars_kernel<<<1, 1, 0, ms>>>(st.d_seq_len, st.seq_len, st.d_step, st.step,
                                             st.d_eff_pos, static_cast<long long>(new_seq_len - 1));
         bck(cudaGetLastError(), "truncate(short) scalars");
@@ -3124,6 +3499,7 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
                 st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, tslot, new_open);
         }
         st.seq_len = new_seq_len;
+        st.host_valid_rows = std::max(new_full_blks * B, std::min(st.host_valid_rows, new_seq_len));
         const long long eff = static_cast<long long>(W - 1) * B + (new_open - 1);
         set_scalars_kernel<<<1, 1, 0, ms>>>(st.d_seq_len, st.seq_len, st.d_step, st.step, st.d_eff_pos, eff);
         bck(cudaGetLastError(), "truncate(intra-tail)");
@@ -3204,6 +3580,7 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
             // That open block just completed -> flush to host & seal index!
             impl_->launch_seal_hot_slot(st, slot, blk, ms);
             st.flushed_blks = blk + 1;
+            st.host_valid_rows = std::max(st.host_valid_rows, st.flushed_blks * B);
         }
     }
 
@@ -3224,6 +3601,7 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
         cur_pos += rem_full_blks * B;
         in_off  += rem_full_blks * B;
         st.flushed_blks = blk0 + rem_full_blks;
+        st.host_valid_rows = std::max(st.host_valid_rows, st.flushed_blks * B);
     }
 
     // 3) Trailing partial open block `[cur_pos .. end_pos)`
@@ -3242,20 +3620,30 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
     if (end_pos <= W * B) {
         // Short context: hot_k/hot_v already has EXACT FP16 rows `[0 .. end_pos)` without any lossy roundtrip!
         // Just update page tables, tail extrema, and device scalars.
-        const int32_t n_blks = (end_pos + B - 1) / B;
         const int32_t M = impl_->cfg.max_blocks();
-        std::vector<int32_t> g2c(static_cast<size_t>(H) * W, -1);
-        std::vector<int32_t> c2g(static_cast<size_t>(H) * M, -1);
-        std::vector<int64_t> lrs(static_cast<size_t>(H) * W, st.step);
-        for (int32_t h = 0; h < H; ++h) {
-            for (int32_t b = 0; b < n_blks; ++b) {
-                g2c[static_cast<size_t>(h) * W + b] = b;
-                c2g[static_cast<size_t>(h) * M + b] = b;
+        if (impl_->use_uva && st.old_g2c_tmp != nullptr && st.reseed_dirty != nullptr) {
+            rebuild_page_table_uva_kernel<<<static_cast<unsigned>(H), 256, 0, ms>>>(
+                st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                st.old_g2c_tmp, st.reseed_dirty,
+                H, W, M, B, impl_->cfg.sink_blocks, impl_->cfg.local_blocks,
+                impl_->cfg.local_slot_start(), impl_->cfg.tail_slot(),
+                st.seq_len, end_pos, st.step, false, false);
+            bck(cudaGetLastError(), "rebuild_page_table_uva_kernel(short)");
+        } else {
+            const int32_t n_blks = (end_pos + B - 1) / B;
+            std::vector<int32_t> g2c(static_cast<size_t>(H) * W, -1);
+            std::vector<int32_t> c2g(static_cast<size_t>(H) * M, -1);
+            std::vector<int64_t> lrs(static_cast<size_t>(H) * W, st.step);
+            for (int32_t h = 0; h < H; ++h) {
+                for (int32_t b = 0; b < n_blks; ++b) {
+                    g2c[static_cast<size_t>(h) * W + b] = b;
+                    c2g[static_cast<size_t>(h) * M + b] = b;
+                }
             }
+            bck(cudaMemcpyAsync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "short g2c");
+            bck(cudaMemcpyAsync(st.cpu_to_gpu, c2g.data(), c2g.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "short c2g");
+            bck(cudaMemcpyAsync(st.last_selected_step, lrs.data(), lrs.size() * sizeof(int64_t), cudaMemcpyHostToDevice, ms), "short lrs");
         }
-        bck(cudaMemcpyAsync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "short g2c");
-        bck(cudaMemcpyAsync(st.cpu_to_gpu, c2g.data(), c2g.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "short c2g");
-        bck(cudaMemcpyAsync(st.last_selected_step, lrs.data(), lrs.size() * sizeof(int64_t), cudaMemcpyHostToDevice, ms), "short lrs");
         if (st.tail_k_min != nullptr) {
             const int32_t last_blk = (end_pos - 1) / B;
             const int32_t valid_in_last = (end_pos % B == 0) ? B : (end_pos % B);
@@ -3271,7 +3659,7 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
     } else {
         // Long context (> W * B): rebuild canonical zero-hole hot slab (sink + preserved/backfilled sparse + ring + tail)
         impl_->rebuild_hot_slab_for_len(layer, end_pos, /*preserve_sparse=*/true,
-                                        (tail_rem > 0) ? open_slot : -1, ms);
+                                        (tail_rem > 0) ? open_slot : -1, ms, /*allow_diff_skip=*/true);
     }
 }
 
@@ -3300,33 +3688,10 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
     const int32_t tail_slot = (st.seq_len <= W * B) ? st.flushed_blks : impl_->cfg.tail_slot();
 
     if (impl_->use_uva) {
-        if (impl_->cfg.host_quant == BasinHostQuant::kWhtInt4) {
-            const int32_t items = count * H;
-            const unsigned grid = static_cast<unsigned>((items + 7) / 8);
-            auto run = [&](auto td) {
-                constexpr int DC = decltype(td)::value;
-                materialize_range_wht4_kernel<DC><<<grid, 256, 0, ms>>>(
-                    st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv, impl_->d_wht_signs,
-                    st.hot_k, st.hot_v, reinterpret_cast<half*>(dst_k_f16), reinterpret_cast<half*>(dst_v_f16),
-                    H, M, B, row0, count, flushed_rows, tail_slot);
-            };
-            switch (D) {
-                case 64:  run(std::integral_constant<int, 64>{});  break;
-                case 128: run(std::integral_constant<int, 128>{}); break;
-                case 192: run(std::integral_constant<int, 192>{}); break;
-                case 256: run(std::integral_constant<int, 256>{}); break;
-                case 320: run(std::integral_constant<int, 320>{}); break;
-                case 512: run(std::integral_constant<int, 512>{}); break;
-                default: throw std::invalid_argument("BasinKV: unsupported WHT-INT4 head_dim");
-            }
-        } else {
-            const dim3 grid(static_cast<unsigned>(count), static_cast<unsigned>(H));
-            materialize_range_int8_kernel<<<grid, 128, 0, ms>>>(
-                st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
-                st.hot_k, st.hot_v, reinterpret_cast<half*>(dst_k_f16), reinterpret_cast<half*>(dst_v_f16),
-                H, M, B, D, row0, count, flushed_rows, tail_slot);
-        }
-        bck(cudaGetLastError(), "materialize_range_kernel");
+        impl_->launch_materialize_raw(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                                      st.hot_k, st.hot_v, reinterpret_cast<half*>(dst_k_f16),
+                                      reinterpret_cast<half*>(dst_v_f16),
+                                      M, row0, count, flushed_rows, tail_slot, ms);
     } else {
         // Non-UVA fallback: upload needed blocks into staging & dequantize tile-by-tile
         const int32_t row_end = row0 + count;
@@ -3352,35 +3717,12 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
                 const int32_t tc  = tr1 - tr0;
                 const int32_t local_row0 = tr0 - blk * B;
                 const int64_t dst_row_off = static_cast<int64_t>(tr0 - row0) * H * D;
-                if (impl_->cfg.host_quant == BasinHostQuant::kWhtInt4) {
-                    const int32_t items = tc * H;
-                    const unsigned grid = static_cast<unsigned>((items + 7) / 8);
-                    auto run = [&](auto td) {
-                        constexpr int DC = decltype(td)::value;
-                        materialize_range_wht4_kernel<DC><<<grid, 256, 0, ms>>>(
-                            impl_->stage_k_dev, impl_->stage_v_dev, impl_->stage_sk_dev, impl_->stage_sv_dev, impl_->d_wht_signs,
-                            st.hot_k, st.hot_v, reinterpret_cast<half*>(dst_k_f16) + dst_row_off,
-                            reinterpret_cast<half*>(dst_v_f16) + dst_row_off,
-                            H, nb, B, local_row0, tc, nb * B, tail_slot);
-                    };
-                    switch (D) {
-                        case 64:  run(std::integral_constant<int, 64>{});  break;
-                        case 128: run(std::integral_constant<int, 128>{}); break;
-                        case 192: run(std::integral_constant<int, 192>{}); break;
-                        case 256: run(std::integral_constant<int, 256>{}); break;
-                        case 320: run(std::integral_constant<int, 320>{}); break;
-                        case 512: run(std::integral_constant<int, 512>{}); break;
-                        default: throw std::invalid_argument("BasinKV: unsupported WHT-INT4 head_dim");
-                    }
-                } else {
-                    const dim3 grid(static_cast<unsigned>(tc), static_cast<unsigned>(H));
-                    materialize_range_int8_kernel<<<grid, 128, 0, ms>>>(
-                        impl_->stage_k_dev, impl_->stage_v_dev, impl_->stage_sk_dev, impl_->stage_sv_dev,
-                        st.hot_k, st.hot_v, reinterpret_cast<half*>(dst_k_f16) + dst_row_off,
-                        reinterpret_cast<half*>(dst_v_f16) + dst_row_off,
-                        H, nb, B, D, local_row0, tc, nb * B, tail_slot);
-                }
-                bck(cudaGetLastError(), "non-uva materialize");
+                impl_->launch_materialize_raw(impl_->stage_k_dev, impl_->stage_v_dev,
+                                              impl_->stage_sk_dev, impl_->stage_sv_dev,
+                                              st.hot_k, st.hot_v,
+                                              reinterpret_cast<half*>(dst_k_f16) + dst_row_off,
+                                              reinterpret_cast<half*>(dst_v_f16) + dst_row_off,
+                                              nb, local_row0, tc, nb * B, tail_slot, ms);
                 bck(cudaStreamSynchronize(ms), "non-uva mat sync");
             }
         }
@@ -3440,6 +3782,7 @@ void BasinKvPool::append_decode_token_f32(int32_t layer, const float* k_f32, con
             bck(cudaStreamSynchronize(ms), "non-uva flush sync");
         }
         st.flushed_blks = prev_blk + 1;
+        st.host_valid_rows = std::max(st.host_valid_rows, st.flushed_blks * B);
     }
 
     append_decode_token_kernel<<<1, 256, 0, ms>>>(
@@ -3681,27 +4024,20 @@ void BasinKvPool::export_rows_f16(int32_t layer, int32_t first, int32_t count,
     const int32_t row_elems = impl_->cfg.n_head_kv * impl_->cfg.head_dim;
     const size_t row_bytes = static_cast<size_t>(row_elems) * sizeof(uint16_t);
     const int32_t chunk_cap = std::min<int32_t>(count, 2048);
+    const size_t chunk_bytes = static_cast<size_t>(chunk_cap) * row_bytes;
 
-    uint16_t *tmp_k = nullptr, *tmp_v = nullptr;
-    bck(cudaMalloc(&tmp_k, static_cast<size_t>(chunk_cap) * row_bytes), "export tmp_k");
-    try {
-        bck(cudaMalloc(&tmp_v, static_cast<size_t>(chunk_cap) * row_bytes), "export tmp_v");
-        for (int32_t off = 0; off < count; off += chunk_cap) {
-            const int32_t m = std::min(count - off, chunk_cap);
-            materialize_range_f16(layer, first + off, m, tmp_k, tmp_v, main_stream);
-            bck(cudaMemcpyAsync(dst_k_host + static_cast<size_t>(off) * row_elems, tmp_k,
-                                static_cast<size_t>(m) * row_bytes, cudaMemcpyDeviceToHost, ms), "export d2h k");
-            bck(cudaMemcpyAsync(dst_v_host + static_cast<size_t>(off) * row_elems, tmp_v,
-                                static_cast<size_t>(m) * row_bytes, cudaMemcpyDeviceToHost, ms), "export d2h v");
-            bck(cudaStreamSynchronize(ms), "export sync");
-        }
-    } catch (...) {
-        if (tmp_v) cudaFree(tmp_v);
-        if (tmp_k) cudaFree(tmp_k);
-        throw;
+    uint8_t* raw = static_cast<uint8_t*>(impl_->ensure_io_scratch(2u * chunk_bytes));
+    uint16_t* tmp_k = reinterpret_cast<uint16_t*>(raw);
+    uint16_t* tmp_v = reinterpret_cast<uint16_t*>(raw + chunk_bytes);
+    for (int32_t off = 0; off < count; off += chunk_cap) {
+        const int32_t m = std::min(count - off, chunk_cap);
+        materialize_range_f16(layer, first + off, m, tmp_k, tmp_v, main_stream);
+        bck(cudaMemcpyAsync(dst_k_host + static_cast<size_t>(off) * row_elems, tmp_k,
+                            static_cast<size_t>(m) * row_bytes, cudaMemcpyDeviceToHost, ms), "export d2h k");
+        bck(cudaMemcpyAsync(dst_v_host + static_cast<size_t>(off) * row_elems, tmp_v,
+                            static_cast<size_t>(m) * row_bytes, cudaMemcpyDeviceToHost, ms), "export d2h v");
+        bck(cudaStreamSynchronize(ms), "export sync");
     }
-    cudaFree(tmp_v);
-    cudaFree(tmp_k);
 }
 
 void BasinKvPool::import_rows_f16(int32_t layer, const uint16_t* src_k_host, const uint16_t* src_v_host,
@@ -3717,38 +4053,476 @@ void BasinKvPool::import_rows_f16(int32_t layer, const uint16_t* src_k_host, con
     const size_t row_f16_bytes = static_cast<size_t>(row_elems) * sizeof(uint16_t);
     const size_t row_f32_bytes = static_cast<size_t>(row_elems) * sizeof(float);
     const int32_t chunk_cap = std::min<int32_t>(count, 2048);
+    const size_t f32_chunk_b = static_cast<size_t>(chunk_cap) * row_f32_bytes;
+    const size_t f16_chunk_b = static_cast<size_t>(chunk_cap) * row_f16_bytes;
 
-    half *hk = nullptr, *hv = nullptr;
-    float *fk = nullptr, *fv = nullptr;
-    try {
-        bck(cudaMalloc(&hk, static_cast<size_t>(chunk_cap) * row_f16_bytes), "import hk");
-        bck(cudaMalloc(&hv, static_cast<size_t>(chunk_cap) * row_f16_bytes), "import hv");
-        bck(cudaMalloc(&fk, static_cast<size_t>(chunk_cap) * row_f32_bytes), "import fk");
-        bck(cudaMalloc(&fv, static_cast<size_t>(chunk_cap) * row_f32_bytes), "import fv");
-        for (int32_t off = 0; off < count; off += chunk_cap) {
-            const int32_t m = std::min(count - off, chunk_cap);
-            const int64_t elems = static_cast<int64_t>(m) * row_elems;
-            bck(cudaMemcpyAsync(hk, src_k_host + static_cast<size_t>(off) * row_elems,
-                                static_cast<size_t>(m) * row_f16_bytes, cudaMemcpyHostToDevice, ms), "import h2d k");
-            bck(cudaMemcpyAsync(hv, src_v_host + static_cast<size_t>(off) * row_elems,
-                                static_cast<size_t>(m) * row_f16_bytes, cudaMemcpyHostToDevice, ms), "import h2d v");
-            f16_to_f32_kernel<<<static_cast<unsigned>((elems + 255) / 256), 256, 0, ms>>>(hk, fk, elems);
-            f16_to_f32_kernel<<<static_cast<unsigned>((elems + 255) / 256), 256, 0, ms>>>(hv, fv, elems);
-            bck(cudaGetLastError(), "f16_to_f32_kernel");
-            append_prefill_chunk_f32(layer, fk, fv, first + off, m, main_stream);
-            bck(cudaStreamSynchronize(ms), "import sync");
-        }
-    } catch (...) {
-        if (fv) cudaFree(fv);
-        if (fk) cudaFree(fk);
-        if (hv) cudaFree(hv);
-        if (hk) cudaFree(hk);
-        throw;
+    uint8_t* raw = static_cast<uint8_t*>(impl_->ensure_io_scratch(2u * f32_chunk_b + 2u * f16_chunk_b));
+    float* fk = reinterpret_cast<float*>(raw);
+    float* fv = reinterpret_cast<float*>(raw + f32_chunk_b);
+    half*  hk = reinterpret_cast<half*>(raw + 2u * f32_chunk_b);
+    half*  hv = reinterpret_cast<half*>(raw + 2u * f32_chunk_b + f16_chunk_b);
+    for (int32_t off = 0; off < count; off += chunk_cap) {
+        const int32_t m = std::min(count - off, chunk_cap);
+        const int64_t elems = static_cast<int64_t>(m) * row_elems;
+        bck(cudaMemcpyAsync(hk, src_k_host + static_cast<size_t>(off) * row_elems,
+                            static_cast<size_t>(m) * row_f16_bytes, cudaMemcpyHostToDevice, ms), "import h2d k");
+        bck(cudaMemcpyAsync(hv, src_v_host + static_cast<size_t>(off) * row_elems,
+                            static_cast<size_t>(m) * row_f16_bytes, cudaMemcpyHostToDevice, ms), "import h2d v");
+        f16_to_f32_kernel<<<static_cast<unsigned>((elems + 255) / 256), 256, 0, ms>>>(hk, fk, elems);
+        f16_to_f32_kernel<<<static_cast<unsigned>((elems + 255) / 256), 256, 0, ms>>>(hv, fv, elems);
+        bck(cudaGetLastError(), "f16_to_f32_kernel");
+        append_prefill_chunk_f32(layer, fk, fv, first + off, m, main_stream);
+        bck(cudaStreamSynchronize(ms), "import sync");
     }
-    cudaFree(fv);
-    cudaFree(fk);
-    cudaFree(hv);
-    cudaFree(hk);
+}
+
+void BasinKvPool::pad_zeros_to(int32_t layer, int32_t target_seq_len, void* main_stream) {
+    impl_->validate_layer(layer);
+    if (target_seq_len < 0 || target_seq_len > impl_->cfg.max_seq_len)
+        throw std::out_of_range("BasinKV: pad_zeros_to target_seq_len out of range");
+    const LayerState& lst = impl_->layers[static_cast<size_t>(layer)];
+    if (!lst.device_state_dirty && lst.seq_len >= target_seq_len) return;
+    ScopedDevice dev(impl_->cfg.device_id);
+    cudaStream_t ms = to_stream(main_stream);
+    wait_layer_ready(layer, main_stream);
+    impl_->sync_layer_if_dirty(layer, ms);
+    const int32_t cur = impl_->layers[static_cast<size_t>(layer)].seq_len;
+    if (cur >= target_seq_len) return;
+
+    const int32_t need = target_seq_len - cur;
+    const int32_t row_elems = impl_->cfg.n_head_kv * impl_->cfg.head_dim;
+    const int32_t chunk_cap = std::min<int32_t>(need, 2048);
+    const size_t bytes = static_cast<size_t>(chunk_cap) * static_cast<size_t>(row_elems) * sizeof(float);
+    float* z = static_cast<float*>(impl_->ensure_io_scratch(bytes));
+    bck(cudaMemsetAsync(z, 0, bytes, ms), "pad_zeros_to memset");
+    for (int32_t pos = cur; pos < target_seq_len;) {
+        const int32_t m = std::min<int32_t>(target_seq_len - pos, chunk_cap);
+        append_prefill_chunk_f32(layer, z, z, pos, m, main_stream);
+        pos += m;
+    }
+}
+
+void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {
+    if (&src == this) return;
+    if (!impl_->initialized || !src.impl_->initialized)
+        throw std::logic_error("BasinKV: copy_from called on uninitialized pool");
+    const BasinKvConfig& c = impl_->cfg;
+    const BasinKvConfig& sc = src.impl_->cfg;
+    if (c.n_layers != sc.n_layers || c.n_head_q != sc.n_head_q || c.n_head_kv != sc.n_head_kv ||
+        c.head_dim != sc.head_dim || c.block_size != sc.block_size ||
+        c.resident_blocks() != sc.resident_blocks() || c.max_blocks() != sc.max_blocks() ||
+        c.index_mode != sc.index_mode || c.host_quant != sc.host_quant || c.device_id != sc.device_id ||
+        c.summary_first_layer != sc.summary_first_layer) {
+        throw std::invalid_argument("BasinKV: copy_from geometry/mode mismatch");
+    }
+
+    ScopedDevice dev(c.device_id);
+    cudaStream_t ms = to_stream(main_stream);
+    const_cast<BasinKvPool&>(src).join_all_pending(main_stream);
+    join_all_pending(main_stream);
+    const bool src_dirty = src.impl_->any_dirty_layers();
+    if (src_dirty) src.impl_->enqueue_dirty_scalar_copies(ms);
+    bck(cudaStreamSynchronize(ms), "copy_from pre-sync main");
+    if (src.impl_->bg_stream) bck(cudaStreamSynchronize(src.impl_->bg_stream), "copy_from pre-sync src bg");
+    if (impl_->bg_stream) bck(cudaStreamSynchronize(impl_->bg_stream), "copy_from pre-sync dst bg");
+    if (src_dirty) src.impl_->finish_dirty_scalar_copies();
+    for (LayerState& d : impl_->layers) d.lookahead_pending = false;
+
+    const size_t Hq = static_cast<size_t>(c.n_head_q);
+    const size_t Hk = static_cast<size_t>(c.n_head_kv);
+    const size_t D  = static_cast<size_t>(c.head_dim);
+    const size_t B  = static_cast<size_t>(c.block_size);
+    const size_t W  = static_cast<size_t>(c.resident_blocks());
+    const size_t M  = static_cast<size_t>(c.max_blocks());
+    const size_t hd = static_cast<size_t>(c.host_kv_dim());
+    const size_t hot_bytes = W * B * Hk * D * sizeof(half);
+    const size_t hm = Hk * M;
+    const size_t be = B * hd;
+
+    for (int32_t l = 0; l < c.n_layers; ++l) {
+        const LayerState& s = src.impl_->layers[static_cast<size_t>(l)];
+        LayerState& d = impl_->layers[static_cast<size_t>(l)];
+        if (s.seq_len <= 0) {
+            reset_layer(l, main_stream);
+            continue;
+        }
+        bck(cudaMemcpyAsync(d.hot_k, s.hot_k, hot_bytes, cudaMemcpyDeviceToDevice, ms), "copy_from hot_k");
+        bck(cudaMemcpyAsync(d.hot_v, s.hot_v, hot_bytes, cudaMemcpyDeviceToDevice, ms), "copy_from hot_v");
+        if (c.layer_has_summary(l)) {
+            if (c.index_mode == BasinIndexMode::kSphereInt4) {
+                bck(cudaMemcpyAsync(d.sphere_packed, s.sphere_packed, hm * (D / 2), cudaMemcpyDeviceToDevice, ms),
+                    "copy_from sphere_packed");
+                bck(cudaMemcpyAsync(d.sphere_scale, s.sphere_scale, hm * sizeof(float), cudaMemcpyDeviceToDevice, ms),
+                    "copy_from sphere_scale");
+                bck(cudaMemcpyAsync(d.sphere_radii, s.sphere_radii, hm * 2 * sizeof(half), cudaMemcpyDeviceToDevice, ms),
+                    "copy_from sphere_radii");
+            } else {
+                bck(cudaMemcpyAsync(d.idx_k_min, s.idx_k_min, hm * D, cudaMemcpyDeviceToDevice, ms), "copy_from idx_k_min");
+                bck(cudaMemcpyAsync(d.idx_k_max, s.idx_k_max, hm * D, cudaMemcpyDeviceToDevice, ms), "copy_from idx_k_max");
+                bck(cudaMemcpyAsync(d.idx_smin, s.idx_smin, hm * sizeof(float), cudaMemcpyDeviceToDevice, ms),
+                    "copy_from idx_smin");
+                bck(cudaMemcpyAsync(d.idx_smax, s.idx_smax, hm * sizeof(float), cudaMemcpyDeviceToDevice, ms),
+                    "copy_from idx_smax");
+                bck(cudaMemcpyAsync(d.tail_k_min, s.tail_k_min, Hk * D * sizeof(float), cudaMemcpyDeviceToDevice, ms),
+                    "copy_from tail_k_min");
+                bck(cudaMemcpyAsync(d.tail_k_max, s.tail_k_max, Hk * D * sizeof(float), cudaMemcpyDeviceToDevice, ms),
+                    "copy_from tail_k_max");
+            }
+        }
+        bck(cudaMemcpyAsync(d.d_seq_len, s.d_seq_len, sizeof(int32_t), cudaMemcpyDeviceToDevice, ms),
+            "copy_from d_seq_len");
+        bck(cudaMemcpyAsync(d.d_step, s.d_step, sizeof(int64_t), cudaMemcpyDeviceToDevice, ms), "copy_from d_step");
+        bck(cudaMemcpyAsync(d.d_eff_pos, s.d_eff_pos, sizeof(long long), cudaMemcpyDeviceToDevice, ms),
+            "copy_from d_eff_pos");
+        bck(cudaMemcpyAsync(d.gpu_to_cpu, s.gpu_to_cpu, Hk * W * sizeof(int32_t), cudaMemcpyDeviceToDevice, ms),
+            "copy_from g2c");
+        bck(cudaMemcpyAsync(d.cpu_to_gpu, s.cpu_to_gpu, hm * sizeof(int32_t), cudaMemcpyDeviceToDevice, ms),
+            "copy_from c2g");
+        bck(cudaMemcpyAsync(d.last_selected_step, s.last_selected_step, Hk * W * sizeof(int64_t),
+                            cudaMemcpyDeviceToDevice, ms), "copy_from lrs");
+        bck(cudaMemcpyAsync(d.admitted_counter, s.admitted_counter, sizeof(uint64_t), cudaMemcpyDeviceToDevice, ms),
+            "copy_from admitted");
+        bck(cudaMemcpyAsync(d.q_staging, s.q_staging, Hq * D * sizeof(float), cudaMemcpyDeviceToDevice, ms),
+            "copy_from q_staging");
+
+        const int32_t fb = std::clamp<int32_t>(s.flushed_blks, 0, c.max_blocks());
+        const int32_t host_blks = std::clamp<int32_t>(
+            std::max(fb, (s.host_valid_rows + c.block_size - 1) / c.block_size), 0, c.max_blocks());
+        if (host_blks > 0) {
+            const size_t kv_copy = static_cast<size_t>(host_blks) * be;
+            const size_t sc_copy = static_cast<size_t>(host_blks) * B * sizeof(float);
+            for (size_t h = 0; h < Hk; ++h) {
+                const size_t blk_base = h * M;
+                std::memcpy(d.host_k_i8 + blk_base * be, s.host_k_i8 + blk_base * be, kv_copy);
+                std::memcpy(d.host_v_i8 + blk_base * be, s.host_v_i8 + blk_base * be, kv_copy);
+                std::memcpy(d.host_k_scale + blk_base * B, s.host_k_scale + blk_base * B, sc_copy);
+                std::memcpy(d.host_v_scale + blk_base * B, s.host_v_scale + blk_base * B, sc_copy);
+            }
+        }
+        d.seq_len = s.seq_len;
+        d.flushed_blks = fb;
+        d.host_valid_rows = s.host_valid_rows;
+        d.step = s.step;
+        d.lookahead_pending = false;
+        d.device_state_dirty = false;
+    }
+    bck(cudaStreamSynchronize(ms), "copy_from post-sync");
+}
+
+size_t BasinKvPool::packed_row_bytes() const noexcept {
+    if (!impl_ || !impl_->initialized) return 0u;
+    return basinkv_packed_row_bytes(impl_->cfg.n_head_kv, impl_->cfg.head_dim, impl_->cfg.host_quant);
+}
+
+void BasinKvPool::export_rows_packed(int32_t layer, int32_t first, int32_t count,
+                                     uint8_t* dst_host, void* main_stream) {
+    impl_->validate_layer(layer);
+    if (count < 0) throw std::out_of_range("BasinKV: export_rows_packed negative count");
+    if (count == 0) return;
+    if (!dst_host) throw std::invalid_argument("BasinKV: null export_rows_packed destination");
+
+    ScopedDevice dev(impl_->cfg.device_id);
+    cudaStream_t ms = to_stream(main_stream);
+    wait_layer_ready(layer, main_stream);
+    impl_->sync_layer_if_dirty(layer, ms);
+
+    LayerState& st = impl_->layers[static_cast<size_t>(layer)];
+    impl_->ensure_completed_tail_flushed(st, ms);
+    if (first < 0 || first > st.seq_len || count > st.seq_len - first)
+        throw std::out_of_range("BasinKV: export_rows_packed out of seq_len bounds");
+
+    bck(cudaStreamSynchronize(ms), "export_rows_packed pre-sync");
+
+    const int32_t H = impl_->cfg.n_head_kv;
+    const int32_t D = impl_->cfg.head_dim;
+    const int32_t B = impl_->cfg.block_size;
+    const int32_t W = impl_->cfg.resident_blocks();
+    const int32_t M = impl_->cfg.max_blocks();
+    const size_t  hd = static_cast<size_t>(impl_->cfg.host_kv_dim());
+    const bool    is_wht4 = (impl_->cfg.host_quant == BasinHostQuant::kWhtInt4);
+    const size_t  row_b = basinkv_packed_row_bytes(H, D, impl_->cfg.host_quant);
+    const size_t  k_q_off  = 0u;
+    const size_t  v_q_off  = static_cast<size_t>(H) * hd;
+    const size_t  k_sc_off = 2u * static_cast<size_t>(H) * hd;
+    const size_t  v_sc_off = k_sc_off + static_cast<size_t>(H) * sizeof(float);
+
+    const int32_t end_row      = first + count;
+    const int32_t flushed_rows = st.flushed_blks * B;
+    const int32_t host_rows    = std::min(st.seq_len, std::max(flushed_rows, st.host_valid_rows));
+    const int32_t host_end     = std::min(end_row, host_rows);
+
+    for (int32_t log_row = first; log_row < host_end; ++log_row) {
+        const int32_t r   = log_row - first;
+        const int32_t blk = log_row / B;
+        const int32_t off = log_row - blk * B;
+        uint8_t* rp = dst_host + static_cast<size_t>(r) * row_b;
+        for (int32_t h = 0; h < H; ++h) {
+            const size_t bidx = static_cast<size_t>(h) * static_cast<size_t>(M) + static_cast<size_t>(blk);
+            const size_t ti   = bidx * static_cast<size_t>(B) + static_cast<size_t>(off);
+            std::memcpy(rp + k_q_off  + static_cast<size_t>(h) * hd, st.host_k_i8 + ti * hd, hd);
+            std::memcpy(rp + v_q_off  + static_cast<size_t>(h) * hd, st.host_v_i8 + ti * hd, hd);
+            std::memcpy(rp + k_sc_off + static_cast<size_t>(h) * sizeof(float), st.host_k_scale + ti, sizeof(float));
+            std::memcpy(rp + v_sc_off + static_cast<size_t>(h) * sizeof(float), st.host_v_scale + ti, sizeof(float));
+        }
+    }
+
+    if (end_row > host_rows) {
+        const int32_t tail_begin = std::max(first, host_rows);
+        const int32_t tail_cnt   = end_row - tail_begin;
+        const int32_t tail_slot  = (st.seq_len <= W * B) ? st.flushed_blks : impl_->cfg.tail_slot();
+        const size_t  row_elems  = static_cast<size_t>(H) * static_cast<size_t>(D);
+        const size_t  src_row0   = static_cast<size_t>(tail_slot) * static_cast<size_t>(B) +
+                                   static_cast<size_t>(tail_begin - flushed_rows);
+        const size_t  n_halves   = static_cast<size_t>(tail_cnt) * row_elems;
+        std::vector<uint16_t> hk(n_halves);
+        std::vector<uint16_t> hv(n_halves);
+        bck(cudaMemcpyAsync(hk.data(), st.hot_k + src_row0 * row_elems, n_halves * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, ms), "export_packed tail d2h k");
+        bck(cudaMemcpyAsync(hv.data(), st.hot_v + src_row0 * row_elems, n_halves * sizeof(uint16_t),
+                            cudaMemcpyDeviceToHost, ms), "export_packed tail d2h v");
+        bck(cudaStreamSynchronize(ms), "export_packed tail sync");
+
+        for (int32_t t = 0; t < tail_cnt; ++t) {
+            const int32_t r = (tail_begin + t) - first;
+            uint8_t* rp = dst_host + static_cast<size_t>(r) * row_b;
+            for (int32_t h = 0; h < H; ++h) {
+                const uint16_t* k_src = hk.data() + (static_cast<size_t>(t) * static_cast<size_t>(H) +
+                                                     static_cast<size_t>(h)) * static_cast<size_t>(D);
+                const uint16_t* v_src = hv.data() + (static_cast<size_t>(t) * static_cast<size_t>(H) +
+                                                     static_cast<size_t>(h)) * static_cast<size_t>(D);
+                float sk = 0.0f, sv = 0.0f;
+                if (is_wht4) {
+                    basinkv_quantize_vec_f16_wht4(k_src, impl_->h_wht_signs.data(), D,
+                                                  rp + k_q_off + static_cast<size_t>(h) * hd, &sk);
+                    basinkv_quantize_vec_f16_wht4(v_src, impl_->h_wht_signs.data(), D,
+                                                  rp + v_q_off + static_cast<size_t>(h) * hd, &sv);
+                } else {
+                    basinkv_quantize_vec_f16_int8(k_src, D,
+                                                  reinterpret_cast<int8_t*>(rp + k_q_off + static_cast<size_t>(h) * hd), &sk);
+                    basinkv_quantize_vec_f16_int8(v_src, D,
+                                                  reinterpret_cast<int8_t*>(rp + v_q_off + static_cast<size_t>(h) * hd), &sv);
+                }
+                std::memcpy(rp + k_sc_off + static_cast<size_t>(h) * sizeof(float), &sk, sizeof(float));
+                std::memcpy(rp + v_sc_off + static_cast<size_t>(h) * sizeof(float), &sv, sizeof(float));
+            }
+        }
+    }
+}
+
+void BasinKvPool::import_rows_packed(int32_t layer, const uint8_t* src_host,
+                                     int32_t first, int32_t count, void* main_stream) {
+    impl_->validate_layer(layer);
+    if (count < 0) throw std::out_of_range("BasinKV: import_rows_packed negative count");
+    if (count == 0) return;
+    if (!src_host) throw std::invalid_argument("BasinKV: null import_rows_packed source");
+    if (first < 0 || first > impl_->cfg.max_seq_len || count > impl_->cfg.max_seq_len - first)
+        throw std::out_of_range("BasinKV: import_rows_packed exceeds max_seq_len");
+
+    ScopedDevice dev(impl_->cfg.device_id);
+    cudaStream_t ms = to_stream(main_stream);
+    wait_layer_ready(layer, main_stream);
+    impl_->sync_layer_if_dirty(layer, ms);
+
+    LayerState& st = impl_->layers[static_cast<size_t>(layer)];
+    if (first > st.seq_len)
+        throw std::invalid_argument("BasinKV: non-contiguous packed import (first > seq_len)");
+    if (first < st.seq_len) {
+        truncate_layer(layer, first, main_stream);
+    } else {
+        impl_->ensure_completed_tail_flushed(st, ms);
+    }
+    bck(cudaStreamSynchronize(ms), "import_rows_packed pre-sync");
+
+    const int32_t H = impl_->cfg.n_head_kv;
+    const int32_t D = impl_->cfg.head_dim;
+    const int32_t B = impl_->cfg.block_size;
+    const int32_t W = impl_->cfg.resident_blocks();
+    const int32_t M = impl_->cfg.max_blocks();
+    const int32_t row_elems = H * D;
+    const size_t  hd = static_cast<size_t>(impl_->cfg.host_kv_dim());
+    const bool    is_wht4 = (impl_->cfg.host_quant == BasinHostQuant::kWhtInt4);
+    const size_t  row_b = basinkv_packed_row_bytes(H, D, impl_->cfg.host_quant);
+    const size_t  k_q_off  = 0u;
+    const size_t  v_q_off  = static_cast<size_t>(H) * hd;
+    const size_t  k_sc_off = 2u * static_cast<size_t>(H) * hd;
+    const size_t  v_sc_off = k_sc_off + static_cast<size_t>(H) * sizeof(float);
+
+    const int32_t end_pos       = first + count;
+    const int32_t start_blk     = first / B;
+    const int32_t end_full_blks = end_pos / B;
+    const int32_t open_rem      = end_pos % B;
+
+    // Preserve any unsealed open-tail prefix [start_blk * B .. first) not yet in st.host_*
+    if ((first % B) != 0) {
+        const int32_t miss_begin = std::max(start_blk * B, st.host_valid_rows);
+        const int32_t miss_cnt   = first - miss_begin;
+        if (miss_cnt > 0) {
+            const int32_t cur_tail_slot = (st.seq_len <= W * B) ? start_blk : impl_->cfg.tail_slot();
+            const size_t  src_row0 = static_cast<size_t>(cur_tail_slot) * static_cast<size_t>(B) +
+                                     static_cast<size_t>(miss_begin - start_blk * B);
+            const size_t  n_halves = static_cast<size_t>(miss_cnt) * static_cast<size_t>(row_elems);
+            std::vector<uint16_t> hk(n_halves);
+            std::vector<uint16_t> hv(n_halves);
+            bck(cudaMemcpyAsync(hk.data(), st.hot_k + src_row0 * static_cast<size_t>(row_elems),
+                                n_halves * sizeof(uint16_t), cudaMemcpyDeviceToHost, ms), "import_packed prefix d2h k");
+            bck(cudaMemcpyAsync(hv.data(), st.hot_v + src_row0 * static_cast<size_t>(row_elems),
+                                n_halves * sizeof(uint16_t), cudaMemcpyDeviceToHost, ms), "import_packed prefix d2h v");
+            bck(cudaStreamSynchronize(ms), "import_packed prefix sync");
+
+            for (int32_t t = 0; t < miss_cnt; ++t) {
+                const int32_t log_row = miss_begin + t;
+                const int32_t off = log_row - start_blk * B;
+                for (int32_t h = 0; h < H; ++h) {
+                    const uint16_t* k_src = hk.data() + (static_cast<size_t>(t) * static_cast<size_t>(H) +
+                                                         static_cast<size_t>(h)) * static_cast<size_t>(D);
+                    const uint16_t* v_src = hv.data() + (static_cast<size_t>(t) * static_cast<size_t>(H) +
+                                                         static_cast<size_t>(h)) * static_cast<size_t>(D);
+                    const size_t bidx = static_cast<size_t>(h) * static_cast<size_t>(M) + static_cast<size_t>(start_blk);
+                    const size_t ti   = bidx * static_cast<size_t>(B) + static_cast<size_t>(off);
+                    if (is_wht4) {
+                        basinkv_quantize_vec_f16_wht4(k_src, impl_->h_wht_signs.data(), D,
+                                                      reinterpret_cast<uint8_t*>(st.host_k_i8 + ti * hd),
+                                                      st.host_k_scale + ti);
+                        basinkv_quantize_vec_f16_wht4(v_src, impl_->h_wht_signs.data(), D,
+                                                      reinterpret_cast<uint8_t*>(st.host_v_i8 + ti * hd),
+                                                      st.host_v_scale + ti);
+                    } else {
+                        basinkv_quantize_vec_f16_int8(k_src, D, st.host_k_i8 + ti * hd, st.host_k_scale + ti);
+                        basinkv_quantize_vec_f16_int8(v_src, D, st.host_v_i8 + ti * hd, st.host_v_scale + ti);
+                    }
+                }
+            }
+            st.host_valid_rows = first;
+        }
+    }
+
+    // Scatter all `count` packed rows directly into st.host_* (zero double-quantization)
+    for (int32_t r = 0; r < count; ++r) {
+        const int32_t log_row = first + r;
+        const int32_t blk = log_row / B;
+        const int32_t off = log_row - blk * B;
+        const uint8_t* rp = src_host + static_cast<size_t>(r) * row_b;
+        for (int32_t h = 0; h < H; ++h) {
+            const size_t bidx = static_cast<size_t>(h) * static_cast<size_t>(M) + static_cast<size_t>(blk);
+            const size_t ti   = bidx * static_cast<size_t>(B) + static_cast<size_t>(off);
+            std::memcpy(st.host_k_i8 + ti * hd, rp + k_q_off + static_cast<size_t>(h) * hd, hd);
+            std::memcpy(st.host_v_i8 + ti * hd, rp + v_q_off + static_cast<size_t>(h) * hd, hd);
+            std::memcpy(st.host_k_scale + ti, rp + k_sc_off + static_cast<size_t>(h) * sizeof(float), sizeof(float));
+            std::memcpy(st.host_v_scale + ti, rp + v_sc_off + static_cast<size_t>(h) * sizeof(float), sizeof(float));
+        }
+    }
+
+    // Rebuild GPU block summary index (Quest or Sphere) for all newly completed blocks [start_blk .. end_full_blks)
+    if (impl_->cfg.layer_has_summary(layer) && end_full_blks > start_blk) {
+        const int32_t n_new_blks = end_full_blks - start_blk;
+        const int32_t max_chunk_blks = std::max<int32_t>(1, 2048 / B);
+        const int32_t chunk_blks = std::min<int32_t>(n_new_blks, max_chunk_blks);
+        const size_t  chunk_rows = static_cast<size_t>(chunk_blks) * static_cast<size_t>(B);
+        const size_t  f16_bytes  = chunk_rows * static_cast<size_t>(row_elems) * sizeof(half);
+        const size_t  f32_bytes  = chunk_rows * static_cast<size_t>(row_elems) * sizeof(float);
+
+        half  *tmp_k_f16 = nullptr, *tmp_v_f16 = nullptr;
+        float *tmp_k_f32 = nullptr;
+        try {
+            bck(cudaMalloc(&tmp_k_f16, f16_bytes), "import_packed tmp_k_f16");
+            bck(cudaMalloc(&tmp_v_f16, f16_bytes), "import_packed tmp_v_f16");
+            bck(cudaMalloc(&tmp_k_f32, f32_bytes), "import_packed tmp_k_f32");
+            for (int32_t blk = start_blk; blk < end_full_blks; blk += chunk_blks) {
+                const int32_t nb = std::min(end_full_blks - blk, chunk_blks);
+                const int32_t n_rows = nb * B;
+                const int64_t elems  = static_cast<int64_t>(n_rows) * row_elems;
+                impl_->materialize_from_host_f16(st, blk * B, n_rows, tmp_k_f16, tmp_v_f16, ms);
+                f16_to_f32_kernel<<<static_cast<unsigned>((elems + 255) / 256), 256, 0, ms>>>(tmp_k_f16, tmp_k_f32, elems);
+                bck(cudaGetLastError(), "import_packed f16_to_f32");
+                impl_->launch_seal_prefill_blocks(st, tmp_k_f32, nullptr, blk, nb, 0, ms, /*write_host=*/false);
+            }
+            bck(cudaStreamSynchronize(ms), "import_packed seal sync");
+        } catch (...) {
+            (void) cudaStreamSynchronize(ms);
+            if (tmp_k_f32) (void) cudaFree(tmp_k_f32);
+            if (tmp_v_f16) (void) cudaFree(tmp_v_f16);
+            if (tmp_k_f16) (void) cudaFree(tmp_k_f16);
+            throw;
+        }
+        (void) cudaFree(tmp_k_f32);
+        (void) cudaFree(tmp_v_f16);
+        (void) cudaFree(tmp_k_f16);
+    }
+
+    // Update GPU hot slab, page tables, tail extrema, and device scalars
+    if (end_pos <= W * B) {
+        // Case A: short context, 1:1 linear layout (preserve lossless [0 .. first) in hot slab)
+        const size_t dst_off = static_cast<size_t>(first) * static_cast<size_t>(row_elems);
+        impl_->materialize_from_host_f16(st, first, count, st.hot_k + dst_off, st.hot_v + dst_off, ms);
+        if (open_rem > 0) {
+            const int32_t rem  = B - open_rem;
+            const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
+            zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
+                st.hot_k, st.hot_v, static_cast<int64_t>(end_pos), rem, row_elems);
+            bck(cudaGetLastError(), "import_packed short zero tail");
+        }
+        const int32_t n_blks = (end_pos + B - 1) / B;
+        std::vector<int32_t> g2c(static_cast<size_t>(H) * W, -1);
+        std::vector<int32_t> c2g(static_cast<size_t>(H) * M, -1);
+        std::vector<int64_t> lrs(static_cast<size_t>(H) * W, st.step);
+        for (int32_t h = 0; h < H; ++h) {
+            for (int32_t b = 0; b < n_blks; ++b) {
+                g2c[static_cast<size_t>(h) * W + b] = b;
+                c2g[static_cast<size_t>(h) * M + b] = b;
+            }
+        }
+        bck(cudaMemcpyAsync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "import_packed short g2c");
+        bck(cudaMemcpyAsync(st.cpu_to_gpu, c2g.data(), c2g.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "import_packed short c2g");
+        bck(cudaMemcpyAsync(st.last_selected_step, lrs.data(), lrs.size() * sizeof(int64_t), cudaMemcpyHostToDevice, ms), "import_packed short lrs");
+        if (st.tail_k_min != nullptr) {
+            const int32_t last_blk = (end_pos - 1) / B;
+            const int32_t valid_in_last = (open_rem > 0) ? open_rem : B;
+            const int64_t tot = static_cast<int64_t>(H) * D;
+            recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, last_blk, valid_in_last);
+            bck(cudaGetLastError(), "import_packed short tail extrema");
+        }
+        set_scalars_kernel<<<1, 1, 0, ms>>>(st.d_seq_len, end_pos, st.d_step, st.step,
+                                            st.d_eff_pos, static_cast<long long>(end_pos - 1));
+        bck(cudaGetLastError(), "import_packed short scalars");
+        bck(cudaStreamSynchronize(ms), "import_packed short sync");
+        st.seq_len = end_pos;
+        st.flushed_blks = end_full_blks;
+        st.host_valid_rows = end_pos;
+    } else if (st.seq_len > W * B && (first % B) != 0 && start_blk == end_full_blks && open_rem > 0) {
+        // Case B: intra-tail sparse extension without completing the open block
+        const int32_t tslot = impl_->cfg.tail_slot();
+        const size_t  dst_row0 = static_cast<size_t>(tslot) * static_cast<size_t>(B) + static_cast<size_t>(first % B);
+        const size_t  dst_off  = dst_row0 * static_cast<size_t>(row_elems);
+        impl_->materialize_from_host_f16(st, first, count, st.hot_k + dst_off, st.hot_v + dst_off, ms);
+        const int32_t rem  = B - open_rem;
+        const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
+        zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
+            st.hot_k, st.hot_v, static_cast<int64_t>(tslot) * B + open_rem, rem, row_elems);
+        if (st.tail_k_min != nullptr) {
+            const int64_t tot = static_cast<int64_t>(H) * D;
+            recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, tslot, open_rem);
+        }
+        const long long eff = static_cast<long long>(W - 1) * B + (open_rem - 1);
+        set_scalars_kernel<<<1, 1, 0, ms>>>(st.d_seq_len, end_pos, st.d_step, st.step, st.d_eff_pos, eff);
+        bck(cudaGetLastError(), "import_packed intra-tail");
+        bck(cudaStreamSynchronize(ms), "import_packed intra-tail sync");
+        st.seq_len = end_pos;
+        st.host_valid_rows = end_pos;
+    } else {
+        // Case C: sparse steady state (including crossing W * B or advancing across a block boundary)
+        const int32_t tslot = impl_->cfg.tail_slot();
+        if (open_rem > 0) {
+            const size_t dst_off = static_cast<size_t>(tslot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+            impl_->materialize_from_host_f16(st, end_full_blks * B, open_rem,
+                                             st.hot_k + dst_off, st.hot_v + dst_off, ms);
+        }
+        impl_->rebuild_hot_slab_for_len(layer, end_pos, /*preserve_sparse=*/true,
+                                        (open_rem > 0) ? tslot : -1, ms);
+        bck(cudaStreamSynchronize(ms), "import_packed sparse sync");
+        st.host_valid_rows = end_pos;
+    }
 }
 
 // ---- Test & diagnostic helpers ----

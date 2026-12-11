@@ -584,3 +584,19 @@ and ALU, not by memory. The prompt kernels run 68 ms a layer against 62 ms for I
 | CUDA GPU experts -> CUDA CPU experts (noise floor) | 95.80% | 0.0186 | 0.195 | 4.462 / 4.477 |
 | CUDA GPU experts -> Mac | 95.46% | 0.0207 | 0.241 | 4.486 / 4.477 |
 | CUDA CPU experts -> Mac | 95.38% | 0.0187 | 0.272 | 4.486 / 4.462 |
+
+### Partial-cache `strata-poly` decode controls
+
+- **Adaptive wider window on partial-cache Macs (`--partial-window N`, `0` = off, `3..8`):** Opt-in. On
+  partial-cache Metal unified memory, `--window` defaults to `2` to keep snapshot memory and CPU misses low
+  (override with `--window N` or `STRATA_AUTO_WINDOW=0`). `--partial-window N` widens the verify window to
+  `N` (clamped to `4` on non-spread recurrent models) so conversation repeats (`--lookup`, on by default) can
+  speculate up to `N` tokens while MTP drafting starts at `2` per answer, widens toward `min(N, 4)` after
+  consecutive full accepts, and backs off to `2` if acceptance drops or CPU cold-expert misses spike.
+- **16-bit rollback snapshots (`--snap-dtype f32|fp16|bf16`):** Opt-in (default `f32`, byte-identical).
+  Halves speculative GDN rollback snapshot VRAM; `fp16` auto-switches permanently to `bf16` on overflow with
+  zero reallocation. Recommended alongside `--partial-window`.
+- **Expert profile blending (`terminal/tools/blend_poly_profile.py`):** To extract what a workload run added
+  to a base `--expert-profile` file and blend it with a chosen weight, use
+  `python terminal/tools/blend_poly_profile.py delta ...` and `blend ...` (write to a new file while the
+  server is stopped).
