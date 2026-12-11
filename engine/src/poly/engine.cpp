@@ -3096,7 +3096,7 @@ void Engine::copy_seq(int from, int to) {
 // on.  The expert cache gives it up (shrink_cache()), as if the rows had been there when it was filled: the
 // reserve stays for what is recorded later.  A quarter of the reserve stays free whatever else took VRAM since
 // (mind_vram()).
-// --kv-stage-above reads a prompt with the whole attention cache in VRAM.  Where the card cannot map more of it, the cache is
+// --kv-block-stage-above reads a prompt with the whole attention cache in VRAM.  Where the card cannot map more of it, the cache is
 // cut here (the rows read so far go to the pinned RAM) and the rest of the prompt is read through the ring and the block cache:
 // slower, but a prompt as long as the pinned RAM holds is read.  A call starts here, so every row before pos_ is complete.
 void Engine::cover(int64_t end) {

@@ -307,7 +307,7 @@ a layer on an RX 5700 XT, with the card idle. On that card (Windows 11, ROCm 7.2
 interleaved runs each) the prompt read at 493.3 to 493.8 tokens/s without it and 551.8 to 552.6 with it, the same
 tokens out. On an RTX 4060 (Linux, a pinned copy of the experts) the same prompt read as fast either way.
 
-## Exact long-context attention cache in RAM: `--kv-block-cache` and `--kv-stage-above`
+## Exact long-context attention cache in RAM: `--kv-block-cache` and `--kv-block-stage-above`
 
 Opt-in and off by default. `strata-poly`, Qwen4, one sequence, CUDA and HIP. **`--kv q8_0` only**: the default KV
 format (`fp16`) and `nvfp4` and `q4_0` are refused at start-up and need a follow-up change. The default path is unchanged: with
@@ -324,7 +324,7 @@ before it did, so the block cache serves most of them; the rest (about 165 of 51
 the decode step, with no host gather and no stream sync. The attention kernels then run on those rows with the arithmetic they
 use on a cache in VRAM: **the output is the same, nothing is approximated**.
 
-A prompt is read at the normal speed with the whole cache in VRAM (`--kv-stage-above`). When it ends at N tokens or more the
+A prompt is read at the normal speed with the whole cache in VRAM (`--kv-block-stage-above`). When it ends at N tokens or more the
 rows are copied to RAM in one go (12 to 250 ms, 6K to 252K), the cache is cut to the ring and the block cache, and the VRAM
 it held goes to the expert cache (at 252K the expert cache goes from 922 to 2,019 or 2,370 experts at the cut). Decoding then runs in the same CUDA graphs as
 without the cache. A new conversation, or a request that reads more than 256 new tokens on a cut cache, maps the cache
@@ -332,14 +332,38 @@ whole again from RAM. Below N nothing differs from the default path.
 
 | Setting | Meaning |
 |---|---|
-| `--kv-resident N` | The ring: the newest N cells stay in VRAM (at least 1,024). Required. |
-| `--kv-block-cache M` | The block cache: M 4-cell blocks a layer (a multiple of 32, at least 1,024). Required. |
-| `--kv-block-bypass B` | Slots a step may fill for blocks whose set of the cache is full (default 512, at least 128). |
-| `--kv-stage-above N` | Read prompts with the whole cache in VRAM and cut it when a prompt ends at N tokens or more. `0` (default): the cache is cut from the start and the prompt is read from the cut cache through the older per-token gather, 250 to 570 tokens/s. |
+| `--kv-block-cache [M]` | Turns the feature on. M is the size of the block cache: 4-cell blocks a layer (a multiple of 32, at least 1,024), default 4,096. Needs `--kv q8_0`. It has its own ring of 4,096 cells (45 MB), so it is **not combined with `--kv-resident`** (which keeps its meaning) **or with `--basinkv`**: either is refused at start-up. |
+| `--kv-block-stage-above N` | Read prompts with the whole cache in VRAM and cut it when a prompt ends at N tokens or more (default 1,024). `0`: never stage; the block cache is used from the start and the prompt is read through the older per-token gather, 250 to 570 tokens/s. This mode is **not bit-identical** to plain `--kv q8_0` (the 6K hash differs; the regression test holds the logits within 1e-3), as with `--kv-resident`'s streaming; the default (staged) mode is. |
 
-`--kv-resident 4096 --kv-block-cache 4096 --kv-stage-above 128000` is the setting to start from. After the cut VRAM holds the
-ring (45 MB), the block cache and its bypass (about 200 MB for 4,096 blocks), and the indexer pool (1.3 KB a token). RAM: the pinned rows are
+`--kv q8_0 --kv-block-cache` is the setting to start from. After the cut VRAM holds the ring (45 MB), the block cache and
+its bypass (512 slots, fixed: about 200 MB with 4,096 blocks), and the indexer pool (1.3 KB a token). RAM: the pinned rows are
 allocated for the whole `--max-context` at load, 10.9 KB a token (2.85 GB at 262,144).
+
+**Where the defaults come from.** One card: an RTX 4060 8 GB, UD-IQ4_XS, draft on, `--kv q8_0`, 1,024 generated tokens, two
+runs per row, decode in tokens/s (runs of the same row differ by 3 to 8, so small gaps are noise). Block-cache size, with the
+cut at 128K:
+
+| Blocks | 160K | 252K | Experts from VRAM at 160K / 252K |
+|---:|---:|---:|---:|
+| 2,048 | 74.8 / 75.1 | 71.6 / 70.7 | 76% / 76% |
+| **4,096** | **80.1 / 79.1** | **73.3** | 79% / 80% |
+| 8,192 | 75.3 / 74.4 | 72.3 / 73.5 | 74% / 78% |
+| 16,384 | 74.9 / 76.1 | 68.7 / 70.7 | 74% / 74% |
+
+(The second 252K run with 4,096 blocks stopped at 896 tokens because the model ended its answer, so it is left out.) 4,096
+blocks are first at 160K and first or tied at 252K; the order is not monotonic in size, so the default is a measurement, not a rule.
+The cut at the end of the prompt against the whole cache in VRAM, 4,096 blocks, mean of two runs:
+
+| Context | Whole cache | Cut | Experts from VRAM, whole / cut |
+|---:|---:|---:|---:|
+| 30K | 81.4 | 81.9 | 79% / 77% |
+| 48K | 76.6 | 77.6 | 76% / 78% |
+| 64K | 76.5 | 79.1 | 67% / 70% |
+| 96K | 73.1 | 73.3 | 70% / 76% |
+| 128K | 72.8 | 77.7 | 70% / 80% |
+
+Only the 128K gap is clearly above the noise; the cut is not slower than the whole cache from 30K up on this card. Other cards
+(more VRAM, another PCIe link) may put the best point elsewhere: both settings stay overridable.
 
 ### Measured
 
@@ -350,7 +374,7 @@ allocated for the whole `--max-context` at load, 10.9 KB a token (2.85 GB at 262
 RTX 4060 8 GB (Linux, 8 CPU threads), UD-IQ4_XS, `--kv q8_0 --vram-pool --vram-reserve-mib 384 --ram-experts-mib -1
 --stage-next 1 --ple-direct`, draft on, 1,024 generated tokens (shorter runs understate every mode: the expert cache keeps
 filling while a run decodes; 512 at 512K), one run per cell, about 7% run to run on this box. "Default" is plain `--kv q8_0`; "this change"
-is the recommended setting but 16,384 blocks where two numbers are given; BasinKV is `--basinkv` with its default flags.
+is `--kv-block-cache 4096 --kv-block-stage-above 128000` but 16,384 blocks where two numbers are given; BasinKV is `--basinkv` with its default flags.
 Decode, tokens/s (experts in VRAM at the end of the run, read from the engine's expert count by a one-line log that is not part of
 this change):
 
@@ -385,7 +409,7 @@ Prompt read, tokens/s:
   about 0.8 ms at 252K), and the blocks a token selects that the cache lacks grow from a handful to about 165.
 - **A bigger cache does not help**: with 4,096 and with 16,384 blocks a step misses about the same number of blocks (the
   misses are blocks that are new, not blocks that were evicted), so the 735 MB of the larger cache only takes VRAM from experts.
-- **Without `--kv-stage-above`** the prompt read is 250 to 570 tokens/s: a 252K prompt takes 17 minutes instead of about 2.
+- **With `--kv-block-stage-above 0`** the prompt read is 250 to 570 tokens/s: a 252K prompt takes 17 minutes instead of about 2.
 
 ### On HIP
 
@@ -393,8 +417,8 @@ Prompt read, tokens/s:
 
 An RX 5700 XT 8 GB (Windows, ROCm 7, gfx1010), run with the arguments of the desktop's own serve configuration for this model
 (`--max-context 262144 --expert-profile ... --kv q8_0 --threads 8 --vram-reserve-mib 384 --vram-pool --ram-experts-mib -1
---stage-next 1`, no other settings), draft on, 1,024 generated tokens, one run per cell. "This change" is `--kv-resident
-4096 --kv-block-cache 4096 --kv-stage-above 128000`. The card loads 1,696 to 1,776 experts here (it had about 3.3 GiB free
+--stage-next 1`, no other settings), draft on, 1,024 generated tokens, one run per cell. "This change" is `--kv-block-cache 4096
+--kv-block-stage-above 128000`. The card loads 1,696 to 1,776 experts here (it had about 3.3 GiB free
 under the OS's budget for the process). Decode, tokens/s, and prompt read, tokens/s:
 
 | Context | Default | This change | BasinKV | Prompt read: default | this change | BasinKV |
@@ -418,7 +442,7 @@ under the OS's budget for the process). Decode, tokens/s, and prompt read, token
   cache's kernels are bit-identical to a full cache on this card (`hk_translate_bits`); over 1,500 teacher-forced steps (a 6K
   prompt, experts frozen) a plain run differs from another plain run by a mean probability of 0.0105 (largest 0.314), a run with
   the cache by 0.0105 (largest 0.314) with 2,048 blocks and by 0.0209 (largest 0.310) with 1,024 blocks, and a run with the cache
-  but no `--kv-stage-above` by 0.0286 (largest 0.358).
+  but `--kv-block-stage-above 0` by 0.0286 (largest 0.358).
 
 ### What was checked
 
@@ -426,7 +450,7 @@ under the OS's budget for the process). Decode, tokens/s, and prompt read, token
   drifting selections, ring-edge cells, a partial last block and the bypass, every other step replayed from a captured
   graph (524,288 outputs): RTX 4060 and RX 5700 XT.
 - Experts frozen, 19 default-on switches rolled back, 2,500 tokens past the ring: the same tokens as plain `--kv q8_0` with
-  `--kv-stage-above` at a 6K and a 3K prompt, with a 4,096-block and a 1,024-block cache; and a two-request `--serve` run
+  `--kv-block-stage-above` at a 6K and a 3K prompt, with a 4,096-block and a 1,024-block cache; and a two-request `--serve` run
   (a 6,000-token prompt cut, the conversation extended to 16K tokens, which maps the cache whole again, reads 10K tokens, and
   cuts again) matches plain `--kv q8_0` for all 56 tokens.
 - The default path with the new settings off: the same tokens as the previous commit (1,500 tokens, experts frozen).
@@ -463,8 +487,8 @@ matters most; use this where every selected block must be exact. The quality los
 - One card: with a layer split over several cards the cut acts on the first card only.
 - The cache's age clock is 32 bits and ticks once for every layer of every step: it wraps after about 50 days of continuous
   decoding and starts again with every new conversation.
-- Not run: SYCL and Metal builds (they refuse `--kv-block-cache` at start-up), batched serving (`--batch` turns these
-  settings off), cards other than an RTX 4060 and an RX 5700 XT, contexts above 252K (see above), quality of q8_0 against
+- Not run: SYCL and Metal builds (they refuse `--kv-block-cache` at start-up), batched serving (`--batch` turns this
+  setting off), cards other than an RTX 4060 and an RX 5700 XT, contexts above 252K (see above), quality of q8_0 against
   `--kv fp16` (the default path uses the same q8_0 rows).
 
 ## Long prompts: the sparse-attention indexer

@@ -1301,7 +1301,7 @@ void Qwen4::alloc_caches() {
                     // Under --kv-resident, kv_alloc() caps reservations to opt_.kv_resident rows, whereas QSA
                     // pools and scores every block across the full opt_.max_context (512 B per 4-token block).
                     const size_t n_blocks = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block);
-                    // --kv-stage-above reads prompts with the whole cache in VRAM: the pool grows with the context as
+                    // --kv-block-stage-above reads prompts with the whole cache in VRAM: the pool grows with the context as
                     // the other arrays do, not 335 MB at once (262,144 tokens) that the experts could have had
                     if (kv_staged_) S.idx_pool = (float*) kv_alloc_lazy((size_t) idx_dim_ * sizeof(float), B.idx_block);
                     else
@@ -1739,7 +1739,7 @@ void Qwen4::assign_scratch() {
                      hk_cache(), opt_.kv_block_bypass,
                      kv_staged_ ? kv_stage_resident_ - 4 * (hk_cache() + opt_.kv_block_bypass) : kv_ring());
         if ((kv_staged_ ? kv_stage_resident_ - 4 * (hk_cache() + opt_.kv_block_bypass) : kv_ring()) < 2 * kHkSlack || ((size_t) n_kv_ * head_dim_) % 16 != 0 || ((size_t) n_kv_ * (head_dim_ / 32) * 2) % 16 != 0)
-            throw std::runtime_error("--kv-block-cache needs a ring of at least 128 rows (the command line asks for 1,024) and 16-byte K/V rows");
+            throw std::runtime_error("--kv-block-cache needs a ring of at least 128 rows and 16-byte K/V rows");
     }
 
     if (has_ple_ && runs(ple_layer_)) {

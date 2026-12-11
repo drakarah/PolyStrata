@@ -1903,7 +1903,7 @@ int main() {
                 expect(fp16_ok, "NVFP4 KV: default-off (--kv fp16) path stays bit-exact deterministic");
             }
 
-            // 8c. Synthetic Qwen4 with the attention cache in RAM (--kv-resident --kv-block-cache [--kv-stage-above]) against the
+            // 8c. Synthetic Qwen4 with the attention cache in RAM (--kv-resident --kv-block-cache [--kv-block-stage-above]) against the
             //     resident q8_0 cache.  Staged: the logits are the resident cache's bit for bit before and after the cut, across a
             //     promote and across a reset.  Not staged (the prompt is read through the cut cache): the usual tolerance.
             {
@@ -1980,10 +1980,10 @@ int main() {
                     d_recut = maxdiff(eng->logits(), ref_12);
                     recut_ok = eng->kv_demoted() && d_recut <= 1e-6;
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "  Qwen4 --kv-stage-above failed: %s\n", e.what());
+                    std::fprintf(stderr, "  Qwen4 --kv-block-stage-above failed: %s\n", e.what());
                 }
-                expect(whole_ok, "Host-KV cache: --kv-stage-above reads a prompt with the cache whole: the resident cache's logits");
-                expect(cut_ok, "Host-KV cache: --kv-stage-above cuts the cache once the prompt has ended at N tokens or more");
+                expect(whole_ok, "Host-KV cache: --kv-block-stage-above reads a prompt with the cache whole: the resident cache's logits");
+                expect(cut_ok, "Host-KV cache: --kv-block-stage-above cuts the cache once the prompt has ended at N tokens or more");
                 expect(ring_ok, "Host-KV cache: decoding on the ring and the block cache (graphs) gives the resident cache's logits bit for bit");
                 expect(promote_ok, "Host-KV cache: promote_kv() maps the cache whole again from the pinned rows: the same logits");
                 expect(reset_ok, "Host-KV cache: a new conversation reads its prompt with the cache whole again");
@@ -2012,7 +2012,7 @@ int main() {
                 try {
                     Engine::open(make_hk_opts(true, 100, KvFmt::kFp16));
                 } catch (const std::exception&) { fp16_refused = true; }
-                try {   // --kv-stage-above without a block cache is a plain run
+                try {   // --kv-block-stage-above without a block cache is a plain run
                     Options o = make_hk_opts(false, 0);
                     o.kv_stage_above = 100;
                     auto eng = Engine::open(o);
@@ -2020,10 +2020,10 @@ int main() {
                     eng->demote_kv();
                     nocache_stage_ok = !eng->kv_demoted() && maxdiff(eng->logits(), ref_prompt) <= 1e-6;
                 } catch (const std::exception& e) {
-                    std::fprintf(stderr, "  Qwen4 --kv-stage-above without a cache failed: %s\n", e.what());
+                    std::fprintf(stderr, "  Qwen4 --kv-block-stage-above without a cache failed: %s\n", e.what());
                 }
                 expect(fp16_refused, "Host-KV cache: --kv-block-cache with --kv fp16 is refused");
-                expect(nocache_stage_ok, "Host-KV cache: --kv-stage-above without --kv-block-cache changes nothing");
+                expect(nocache_stage_ok, "Host-KV cache: --kv-block-stage-above without --kv-block-cache changes nothing");
 
                 // A conversation rewound with load_state() (no rows loaded: the new tokens overwrite the cells) must not read a block that
                 // was cached before the rewind.  Both engines do the same: read 24 tokens, decode 280 (cells 24..239 go cold and blocks of

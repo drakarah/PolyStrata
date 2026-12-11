@@ -165,11 +165,12 @@ struct Options {
     bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
                                   ///< so; false: for the whole context at load, as the expert cache gets the rest
     int kv_resident = 0;          ///< attention-cache cells kept resident in VRAM (--kv-resident N); 0 = all of them (default)
-    int kv_block_cache = 0;       ///< Qwen4, with --kv-resident, CUDA, --kv q8_0: slots of a VRAM cache of 4-cell blocks of the pinned
-                                  ///< K/V that QSA selects (--kv-block-cache N, a multiple of 32); 0 = none (default).  kv_resident then
-                                  ///< counts the cache's and the bypass's rows too (main.cpp adds them); Qwen4::kv_ring() takes them off.
-    int kv_block_bypass = 512;    ///< slots refilled every call for blocks whose set is full (--kv-block-bypass N)
-    int kv_stage_above = 0;       ///< --kv-stage-above N (with --kv-block-cache): a prompt is read with the whole attention cache in VRAM
+    int kv_block_cache = 0;       ///< Qwen4, CUDA or HIP, --kv q8_0: slots of a VRAM cache of 4-cell blocks of the pinned K/V that QSA
+                                  ///< selects (--kv-block-cache [N], a multiple of 32, default 4096); 0 = none (default).  kv_resident
+                                  ///< (the ring, which main.cpp sets to 4096 for it) then counts the cache's and the bypass's rows
+                                  ///< too (main.cpp adds them); Qwen4::kv_ring() takes them off.
+    int kv_block_bypass = 512;    ///< slots refilled every call for blocks whose set is full (an engine option; no command-line flag)
+    int kv_stage_above = 0;       ///< --kv-block-stage-above N (with --kv-block-cache): a prompt is read with the whole attention cache in VRAM
                                   ///< (the pinned rows written through) and, when it ends at N tokens or more, the cache is cut to the
                                   ///< ring + block cache; 0 = off (default)
     bool basinkv = false;         ///< opt-in BasinKV sparse KV offload & lookahead prefetch (--basinkv / --kv-sparse)
@@ -687,7 +688,7 @@ public:
     /// request leaves them grown, and the expert cache would stay that much smaller for every request after it.
     /// Returns the bytes given back, which mind_vram() hands to the expert cache.
     size_t trim_kv(int64_t end);
-    /// --kv-stage-above: the attention cache is whole in VRAM while a prompt is read; demote_kv() cuts it to the ring and the
+    /// --kv-block-stage-above: the attention cache is whole in VRAM while a prompt is read; demote_kv() cuts it to the ring and the
     /// block cache once the prompt has ended at kv_stage_above tokens or more, promote_kv() maps it whole again.
     bool kv_staged() const { return kv_staged_; }
     bool kv_demoted() const { return kv_demoted_; }
@@ -1391,7 +1392,7 @@ protected:
     /// and VRAM for the rows the sequence has reached (cover()).
     void* kv_alloc(size_t bytes, int per);
     /// As kv_alloc(), for a buffer that must reach the whole sequence even where the other attention arrays are cut to a ring
-    /// (Qwen4's QSA indexer pool, --kv-stage-above): it grows with cover(), whatever kv_resident says, and trim_kv() leaves it.
+    /// (Qwen4's QSA indexer pool, --kv-block-stage-above): it grows with cover(), whatever kv_resident says, and trim_kv() leaves it.
     void* kv_alloc_lazy(size_t bytes, int per);
     void cover_lazy(int64_t end);
     /// A buffer of the sequence's own that does not grow with it, such as a window layer's ring of rows.
@@ -1405,7 +1406,7 @@ protected:
     };
     /// VRAM in every attention cache for the rows below `end`, before a call writes them.
     void cover(int64_t end);
-    void cover_rows(int64_t end);   // cover() without --kv-stage-above's fall-back
+    void cover_rows(int64_t end);   // cover() without --kv-block-stage-above's fall-back
 
     // VRAM mapped onto addresses reserved for the most it can be, a piece at a time (CUDA's virtual memory
     // management): it grows and shrinks at its end and keeps its address, which recorded launches hold.
@@ -2340,7 +2341,7 @@ protected:
     std::vector<size_t> trade_at_;   ///< per trade number: how many of its pairs follow() has taken
 
     int64_t pos_ = 0;
-    bool kv_staged_ = false, kv_demoted_ = false;   ///< --kv-stage-above
+    bool kv_staged_ = false, kv_demoted_ = false;   ///< --kv-block-stage-above
     bool kv_promoting_ = false;                     ///< promote_kv() is mapping the cache whole: cover() must not cut it again
     int kv_stage_resident_ = 0, kv_stage_cache_ = 0;   ///< what --kv-resident and --kv-block-cache asked, kept while the cache is whole
     int64_t draft_pos_ = 0;              ///< rows written into the draft block's caches (< pos_ after undrafted step())

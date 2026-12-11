@@ -315,17 +315,17 @@ private:
     size_t nvfp4_row_bytes() const { return kv_nvfp4_bytes_per_row(n_kv_, head_dim_); }
     /// Rows of the VRAM arrays that --kv-block-cache gives the block cache and its bypass (counted in opt_.kv_resident).
     int kv_cache_rows() const { return opt_.kv_block_cache > 0 ? 4 * (opt_.kv_block_cache + opt_.kv_block_bypass) : 0; }
-    /// --kv-block-cache's size also while --kv-stage-above keeps the cache whole (opt_.kv_block_cache is 0 then)
+    /// --kv-block-cache's size also while --kv-block-stage-above keeps the cache whole (opt_.kv_block_cache is 0 then)
     int hk_cache() const { return kv_staged_ ? kv_stage_cache_ : opt_.kv_block_cache; }
     int kv_ring() const {
         const int r = opt_.kv_resident - kv_cache_rows();
         return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context && r > 0 ? r : 0;
     }
-    /// The ring the attention arrays are laid out for: --kv-stage-above allocates them as a ring's (per layer, and the pinned
+    /// The ring the attention arrays are laid out for: --kv-block-stage-above allocates them as a ring's (per layer, and the pinned
     /// rows) though kv_ring() is 0, the plain whole-cache path, until demote_kv()
     int kv_ring_alloc() const { return kv_staged_ ? opt_.max_context : kv_ring(); }
     /// --kv-block-cache: QSA decode reads cold cells through a VRAM block cache (qwen4_hostkv.cu), not a host gather.
-    bool hostkv_planned() const {   // the block cache's arrays exist (also while --kv-stage-above keeps the cache whole)
+    bool hostkv_planned() const {   // the block cache's arrays exist (also while --kv-block-stage-above keeps the cache whole)
 #if defined(STRATA_GPU_METAL)
         return false;
 #else
