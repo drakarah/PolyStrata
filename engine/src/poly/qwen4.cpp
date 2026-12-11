@@ -188,6 +188,13 @@ Qwen4::~Qwen4() {
     }
     if (bell_pending_) bell_unwind();
     if (st_) cudaStreamSynchronize(cs(st_));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    try {   // the prompt gather's lent staging rows (a read given up leaves them mapped)
+        lend_give();
+        for (Mapped& m : qsa_gm_) vmm_free(m);
+    } catch (...) {
+    }
+#endif
 #if defined(STRATA_GPU_METAL)
     drop_qwen4_metal_graphs();
     d_ple_table_ = nullptr;

@@ -172,7 +172,7 @@ struct Options {
                                   ///< too (main.cpp adds them); Qwen4::kv_ring() takes them off.
     int kv_block_bypass = 512;    ///< slots refilled every call for blocks whose set is full (an engine option; no command-line flag)
     int kv_stage_above = 0;       ///< --kv-block-stage-above N (with --kv-block-cache): a prompt is read with the whole attention cache in VRAM
-                                  ///< (the pinned rows written through) and, when it ends at N tokens or more, the cache is cut to the
+                                  ///< and, when it ends at N tokens or more, its rows are copied to pinned RAM and the cache is cut to the
                                   ///< ring + block cache; 0 = off (default)
     bool basinkv = false;         ///< opt-in BasinKV sparse KV offload & lookahead prefetch (--basinkv / --kv-sparse)
     int basinkv_resident = 2048;  ///< BasinKV GPU hot-slab budget in tokens (multiple of 256, >= 256; --basinkv-resident N)

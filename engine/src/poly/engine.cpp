@@ -6381,6 +6381,14 @@ void Engine::load(const Options& o) {
     opt_ = o;
     if ((!opt_.kv_grow || opt_.batch > 0) && opt_.kv_resident > 0) opt_.kv_resident = opt_.kv_block_cache = 0;
     kv_staged_ = kv_demoted_ = false;
+    if (opt_.kv_block_cache > 0 && opt_.kv_resident >= opt_.max_context) {
+        // the ring, cache and bypass hold the whole context: nothing would ever be cut (and a staged cut would find no mirror to
+        // restore from), so the cache is off and the plain whole cache is used
+        std::fprintf(stderr, "strata-poly: --kv-block-cache keeps %d rows in VRAM, not fewer than --max-context %d: the attention cache "
+                             "stays whole and --kv-block-cache is off (raise --max-context or lower the cache size)\n",
+                     opt_.kv_resident, opt_.max_context);
+        opt_.kv_resident = opt_.kv_block_cache = opt_.kv_stage_above = 0;
+    }
     if (opt_.kv_stage_above > 0 && opt_.kv_resident > 0 && opt_.kv_block_cache > 0) {
         // the cache is whole (the ring spans the context) until demote_kv(): remember the layout asked for
         kv_stage_resident_ = opt_.kv_resident;

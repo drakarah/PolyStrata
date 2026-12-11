@@ -323,7 +323,7 @@ at the end of a 6K-token run and 940 after a 252K prompt, and decode falls from 
 4-cell blocks. QSA reads the best 512 blocks of each layer for every token, and a token selects mostly the blocks the one
 before it did, so the block cache serves most of them; the rest (about 165 of 512 at 252K) are copied from RAM by a kernel in
 the decode step, with no host gather and no stream sync. The attention kernels then run on those rows with the arithmetic they
-use on a cache in VRAM: **the output is the same, nothing is approximated**.
+use on a cache in VRAM: **nothing is approximated, and the output is the same bits as the same `--kv` format without the cache** (shown with the default-on fused kernels rolled back: with them on, the plain path's fused attention epilogue and the cut path's separate gate round differently in the last bit; see Limits).
 
 A prompt is read at the normal speed with the whole cache in VRAM (`--kv-block-stage-above`). When it ends at N tokens or more the
 rows are copied to RAM in one go (12 to 250 ms, 6K to 252K), the cache is cut to the ring and the block cache, and the VRAM
@@ -514,8 +514,9 @@ matters most; use this where every selected block must be exact. The quality los
 - The pinned RAM rows are allocated for the whole `--max-context` at load.
 - The attention layers of the cut cache run in the CUDA graph only for steps of up to 32 rows.
 - One card: with a layer split over several cards the cut acts on the first card only.
-- The cache's age clock is 32 bits and ticks once for every layer of every step: it wraps after about 50 days of continuous
-  decoding and starts again with every new conversation.
+- **`--max-context` must be larger than the rows the cache keeps in VRAM** (the 4,096-row ring plus 4 rows for each block of the cache and of its 512 bypass slots: 22,528 at the default 4,096 blocks). Below that the whole cache would fit, so the engine prints a message and runs with `--kv-block-cache` off.
+- The cache's age clock is 32 bits and ticks once for every layer of every step: after about 50 days of continuous
+  decoding it wraps and the kernel stops with an error (every new conversation starts it again).
 - Not run: SYCL and Metal builds (they refuse `--kv-block-cache` at start-up), batched serving (`--batch` turns this
   setting off), cards other than an RTX 4060 and an RX 5700 XT, contexts above 252K (see above), the `--serve` rewind and promote run for formats other than `q8_0`, `fp16`, `q4_0` and `nvfp4` at engine level on HIP (`poly_qwen4_test` passes for the four layouts on an RX 5700 XT; `nvfp4` is refused on HIP).
 

@@ -3958,7 +3958,8 @@ void usage() {
                  "  --kv-block-cache [N]   Qwen4, --kv fp16, q8_0, q4_0 or nvfp4, CUDA or HIP: keep the attention cache in pinned RAM behind a VRAM cache of\n"
                  "                         N 4-cell blocks a layer (a multiple of 32, default 4096; the ring is 4096 rows). A\n"
                  "                         prompt is read with the whole cache in VRAM and the cache is cut when it ends, so decode\n"
-                 "                         leaves VRAM to the experts: the same bits as --kv q8_0. Not with --kv-resident or --basinkv\n"
+                 "                         leaves VRAM to the experts: the same bits as the same --kv format without it\n"
+                 "                         (with the default-on fused kernels rolled back; see docs). Not with --kv-resident or --basinkv\n"
                  "  --kv-block-stage-above N  with --kv-block-cache: cut the cache only when a prompt ends at N tokens or more\n"
                  "                         (default 1024; 0 = never stage: the block cache is used from the start)\n"
                  "  --basinkv              opt-in BasinKV sparse KV offload + lookahead prefetch (qwen35moe / clover_moe / qwen4exp /\n"
@@ -4354,7 +4355,16 @@ int main(int argc, char** argv) {
             o.kv_block_cache = kDefaultBlockCache;
             if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') o.kv_block_cache = std::atoi(argv[++i]);
         }
-        else if (a == "--kv-block-stage-above") kv_block_stage_arg = std::atoi(val());
+        else if (a == "--kv-block-stage-above") {
+            const char* v = val();
+            char* end = nullptr;
+            const long n = std::strtol(v, &end, 10);
+            if (end == v || *end != 0 || n < 0 || n > 0x7fffffff) {
+                std::fprintf(stderr, "strata-poly: --kv-block-stage-above N needs N >= 0 (tokens), got '%s'\n", v);
+                return 2;
+            }
+            kv_block_stage_arg = (int) n;
+        }
         else if (a == "--basinkv" || a == "--kv-sparse") o.basinkv = true;
         else if (a == "--basinkv-resident") o.basinkv_resident = std::atoi(val());
         else if (a == "--basinkv-cap") o.basinkv_cap = std::atoi(val());
@@ -4709,8 +4719,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0 or nvfp4 (the other KV formats are not supported)\n");
             return 2;
         }
-        if (o.kv_block_cache < 1024 || o.kv_block_cache % 32 != 0) {
-            std::fprintf(stderr, "strata-poly: --kv-block-cache N needs N to be a multiple of 32 and at least 1,024 (default %d)\n",
+        if (o.kv_block_cache < 1024 || o.kv_block_cache % 32 != 0 || o.kv_block_cache > (1 << 20)) {
+            std::fprintf(stderr, "strata-poly: --kv-block-cache N needs N to be a multiple of 32, at least 1,024 and at most 1,048,576 (default %d)\n",
                          kDefaultBlockCache);
             return 2;
         }
