@@ -10,6 +10,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "warp_xor.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -46,9 +47,14 @@ void launched(const char* what) {
 __device__ __forceinline__ float q4_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(STRATA_WARP_XOR_DPP)
+    static_assert(WARP == 32, "the DPP butterfly is a wave32's");
+    return warp_sum32(v);
+#else
 #pragma unroll
     for (int o = WARP / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, WARP);
     return v;
+#endif
 }
 
 __device__ __forceinline__ float warp_max(float v) {

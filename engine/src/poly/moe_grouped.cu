@@ -10,6 +10,7 @@
 //   - 16-lane sub-warp down path when n_items == 16 (n_ff == 512 on IQ*/Q2_K/Q3_K/IQ4_XS): 100% active lanes, 0-ULP
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "moe_grouped.hpp"
+#include "warp_xor.cuh"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -80,9 +81,13 @@ __device__ __forceinline__ int get_int_b4(const void* x, int i32) {
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(STRATA_WARP_XOR_DPP)
+    return warp_sum32(v);
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+#endif
 }
 
 __device__ __forceinline__ int2 get_int_from_table_16(int q4, const int8_t* table) {
@@ -908,11 +913,15 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
             const float uu = fminf(fmaxf(res[warp][32 + lane] * s_up, -limit), limit);
             const float xi = gg / (1.0f + expf(-gg)) * uu;
             float amax = fabsf(xi), sum = xi;
+#if defined(STRATA_WARP_XOR_DPP)
+            warp_amax_sum32(amax, sum);   // the max stays a shuffle, the sum is DPP (warp_xor.cuh)
+#else
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
                 sum += __shfl_xor_sync(0xffffffffu, sum, o);
             }
+#endif
             const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
             const int8_t q = strata::kernels::q8_1_quant(xi, d, amax);
             block_q8_1* y = hq + static_cast<size_t>(c0 + warp) * hb + blockIdx.x;
@@ -1005,8 +1014,15 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         float v = s[j];
+#if defined(STRATA_WARP_XOR_DPP)
+                        v += warp_xor_f32<8>(v);
+                        v += warp_xor_f32<4>(v);
+                        v += warp_xor_f32<2>(v);
+                        v += warp_xor_f32<1>(v);
+#else
 #pragma unroll
                         for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#endif
                         if (t16 == 0) {
                             const int dst = grp != nullptr ? static_cast<int>(grp->ent_slot[c0 + j]) : (c0 + j);
                             out[static_cast<size_t>(dst) * n_embd + r] = v;

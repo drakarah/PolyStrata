@@ -761,6 +761,12 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                         ${_strata_gpu_runtime_target})
     add_test(NAME poly_moe_grouped_test COMMAND poly_moe_grouped_test)
     set_tests_properties(poly_moe_grouped_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # warp_xor.cuh (the DPP lane exchange of gfx1010) against __shfl_xor_sync: partners and sums, bit for bit
+    add_executable(poly_warp_xor_test src/poly/warp_xor_test.cu)
+    target_include_directories(poly_warp_xor_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(poly_warp_xor_test PRIVATE ${_strata_gpu_runtime_target})
+    add_test(NAME poly_warp_xor_test COMMAND poly_warp_xor_test)
+    set_tests_properties(poly_warp_xor_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   # the Q8_0 KV cache kernels (store_q8 / store_q8_at) against a host reference (GPU, synthetic, no model)
   if(STRATA_BUILD_TESTS)
